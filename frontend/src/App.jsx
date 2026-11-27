@@ -226,14 +226,39 @@ export default function App() {
   const [pageOffset, setPageOffset] = useState(0);
   const [selectedGameId, setSelectedGameId] = useState(null);
   const [chartColors, setChartColors] = useState({});
+  const [colorSlices, setColorSlices] = useState({});
+  const [loadingColorSlices, setLoadingColorSlices] = useState({});
+
+  const ensureColorSlice = async (targetColor) => {
+    if (!targetColor || targetColor === "all" || filters.color !== "all") return;
+    if (colorSlices[targetColor] || loadingColorSlices[targetColor]) return;
+    setLoadingColorSlices((prev) => ({ ...prev, [targetColor]: true }));
+    try {
+      const res = await fetch(
+        `/api/insights?${buildQueryParams({ color: targetColor, trend_granularity: trendMode })}`
+      );
+      const json = await res.json();
+      setColorSlices((prev) => ({ ...prev, [targetColor]: json }));
+    } catch (err) {
+      console.error(`Failed to fetch ${targetColor} chart slice:`, err);
+    } finally {
+      setLoadingColorSlices((prev) => ({ ...prev, [targetColor]: false }));
+    }
+  };
 
   const setChartColor = (chartKey, val) => {
     setChartColors((prev) => ({ ...prev, [chartKey]: val }));
+    if (val === "white" || val === "black") {
+      ensureColorSlice(val);
+    }
   };
 
   const getChartSlice = (chartKey) => {
     const sel = chartColors[chartKey] || "all";
-    return (data?.by_color && data.by_color[sel]) || data || {};
+    if (sel !== "all" && colorSlices[sel]) {
+      return colorSlices[sel];
+    }
+    return data || {};
   };
 
   const buildQueryParams = (extra = {}) => {
@@ -349,6 +374,8 @@ export default function App() {
 
   useEffect(() => {
     setChartColors({});
+    setColorSlices({});
+    setLoadingColorSlices({});
     fetchInsights();
   }, [filters, trendMode]);
 

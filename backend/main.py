@@ -1891,7 +1891,7 @@ def get_insights(
     trend_granularity: Optional[str] = Query("auto"),
 ):
     with psycopg.connect(DB_DSN, row_factory=dict_row) as conn:
-        base_payload = _compute_insights_payload(
+        return _compute_insights_payload(
             conn,
             time_class,
             color,
@@ -1918,64 +1918,6 @@ def get_insights(
             opp_rating_bucket,
             trend_granularity,
         )
-        by_color = {"all": base_payload, "white": base_payload, "black": base_payload}
-        if not color or color == "all":
-            by_color["white"] = _compute_insights_payload(
-                conn,
-                time_class,
-                "white",
-                days,
-                start_date,
-                end_date,
-                eco_code,
-                opening_family,
-                opening_name,
-                my_acc_bucket,
-                opp_acc_bucket,
-                acc_diff_bucket,
-                loss_cause,
-                win_cause,
-                win_termination,
-                game_flow,
-                move_bucket,
-                accuracy_scale,
-                mistake_move_num,
-                mistake_move_san,
-                mistake_classification,
-                end_phase,
-                endgame_entry,
-                opp_rating_bucket,
-                trend_granularity,
-            )
-            by_color["black"] = _compute_insights_payload(
-                conn,
-                time_class,
-                "black",
-                days,
-                start_date,
-                end_date,
-                eco_code,
-                opening_family,
-                opening_name,
-                my_acc_bucket,
-                opp_acc_bucket,
-                acc_diff_bucket,
-                loss_cause,
-                win_cause,
-                win_termination,
-                game_flow,
-                move_bucket,
-                accuracy_scale,
-                mistake_move_num,
-                mistake_move_san,
-                mistake_classification,
-                end_phase,
-                endgame_entry,
-                opp_rating_bucket,
-                trend_granularity,
-            )
-        base_payload["by_color"] = by_color
-        return base_payload
 
 
 @app.get("/api/games")
