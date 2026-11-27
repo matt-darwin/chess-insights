@@ -1,0 +1,3289 @@
+import React, { useEffect, useState } from "react";
+import {
+  ResponsiveContainer,
+  ComposedChart,
+  Bar,
+  Line,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+  Legend,
+  BarChart,
+  Area,
+} from "recharts";
+import {
+  RefreshCw,
+  Trophy,
+  Target,
+  Activity,
+  Scale,
+  Calendar,
+  Eye,
+  FilterX,
+  Flame,
+  TrendingUp,
+  TrendingDown,
+  Zap,
+  Clock,
+  Timer,
+  CalendarDays,
+  ChevronDown,
+  ChevronUp,
+} from "lucide-react";
+import GameModal from "./GameModal";
+
+const DATE_PRESETS = [
+  { label: "7D", days: 7 },
+  { label: "30D", days: 30 },
+  { label: "90D", days: 90 },
+  { label: "1Y", days: 365 },
+  { label: "All", days: 0 },
+];
+
+const ACC_BUCKETS = [
+  { value: "all", label: "All" },
+  { value: "<50", label: "< 50%" },
+  { value: "50-60", label: "50% – 60%" },
+  { value: "60-70", label: "60% – 70%" },
+  { value: "70-80", label: "70% – 80%" },
+  { value: "80-90", label: "80% – 90%" },
+  { value: "90+", label: "90% – 100%" },
+];
+
+const MOVE_BUCKETS = [
+  { value: "all", label: "All Lengths" },
+  { value: "<20", label: "< 20 moves" },
+  { value: "20-30", label: "20 – 29 moves" },
+  { value: "30-40", label: "30 – 39 moves" },
+  { value: "40-50", label: "40 – 49 moves" },
+  { value: "50-60", label: "50 – 59 moves" },
+  { value: "60+", label: "60+ moves" },
+];
+
+const END_PHASE_META = {
+  opening: {
+    label: "Opening",
+    short: "End: Opening",
+    desc: "Decided in the opening phase (≤ 8 moves, ≥ 12 minor/major pieces)",
+    badge: "bg-amber-500/15 text-amber-300 border-amber-500/40",
+  },
+  middlegame: {
+    label: "Middlegame",
+    short: "End: Middlegame",
+    desc: "Decided in the middlegame before reaching endgame material",
+    badge: "bg-indigo-500/15 text-indigo-300 border-indigo-500/40",
+  },
+  endgame: {
+    label: "Endgame",
+    short: "End: Endgame",
+    desc: "Reached the endgame (≤ 6 minor/major pieces remaining)",
+    badge: "bg-teal-500/15 text-teal-300 border-teal-500/40",
+  },
+};
+
+const ENDGAME_ENTRY_META = {
+  winning: {
+    label: "Winning (≥ +1.0)",
+    short: "EG: Winning",
+    desc: "Entered the endgame ahead by at least +1.00 pawns",
+    badge: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40",
+  },
+  level: {
+    label: "Level (-1.0 to +1.0)",
+    short: "EG: Level",
+    desc: "Entered the endgame within ±1.00 pawn evaluation",
+    badge: "bg-sky-500/15 text-sky-300 border-sky-500/40",
+  },
+  behind: {
+    label: "Behind (≤ -1.0)",
+    short: "EG: Behind",
+    desc: "Entered the endgame down by at least -1.00 pawns",
+    badge: "bg-rose-500/15 text-rose-300 border-rose-500/40",
+  },
+};
+
+const DIFF_BUCKETS = [
+  { value: "all", label: "All" },
+  { value: "<-10", label: "< -10% (Outclassed)" },
+  { value: "-10_to_-3", label: "-10% to -3% (Worse)" },
+  { value: "-3_to_+3", label: "-3% to +3% (Even)" },
+  { value: "+3_to_+10", label: "+3% to +10% (Better)" },
+  { value: ">+10", label: "> +10% (Dominated)" },
+];
+
+const LOSS_CAUSE_META = {
+  blunder: { label: "Lost via Blunder", short: "Blunder", color: "bg-rose-500", badge: "bg-rose-500/20 text-rose-300 border-rose-500/40" },
+  mistake: { label: "Lost via Mistake (No Blunder)", short: "Mistake", color: "bg-orange-400", badge: "bg-orange-500/20 text-orange-300 border-orange-500/40" },
+  outplayed: { label: "Outplayed (Clean / Inaccuracies Only)", short: "Outplayed", color: "bg-sky-400", badge: "bg-sky-500/20 text-sky-300 border-sky-500/40" },
+  timeout_clean: { label: "Timeout (Clean Play)", short: "Timeout", color: "bg-amber-400", badge: "bg-amber-500/20 text-amber-300 border-amber-500/40" },
+  unanalyzed: { label: "Not Yet Analyzed", short: "Unanalyzed", color: "bg-slate-600", badge: "bg-slate-700 text-slate-300 border-slate-600" },
+};
+
+const WIN_CAUSE_META = {
+  opp_blunder: { label: "Opponent Blundered", short: "Opp Blunder", color: "bg-emerald-500", badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" },
+  opp_mistake: { label: "Opponent Made a Mistake", short: "Opp Mistake", color: "bg-teal-400", badge: "bg-teal-500/20 text-teal-300 border-teal-500/40" },
+  outplayed: { label: "Outplayed Opponent (Clean Play)", short: "Outplayed", color: "bg-sky-400", badge: "bg-sky-500/20 text-sky-300 border-sky-500/40" },
+  opp_timeout_clean: { label: "Opponent Flagged (Clean Play)", short: "Opp Timeout", color: "bg-amber-400", badge: "bg-amber-500/20 text-amber-300 border-amber-500/40" },
+  unanalyzed: { label: "Not Yet Analyzed", short: "Unanalyzed", color: "bg-slate-600", badge: "bg-slate-700 text-slate-300 border-slate-600" },
+};
+
+const WIN_TERM_META = {
+  checkmated: { label: "Checkmate", color: "bg-emerald-500" },
+  resigned: { label: "Resignation", color: "bg-sky-400" },
+  timeout: { label: "Timeout / Flagged", color: "bg-amber-400" },
+  abandoned: { label: "Abandoned", color: "bg-purple-400" },
+  other: { label: "Other", color: "bg-slate-500" },
+};
+
+const GAME_FLOW_META = {
+  wire_to_wire_win: {
+    label: "Took Lead & Never Let Go",
+    short: "Wire-to-Wire Win",
+    color: "bg-emerald-500",
+    badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+  },
+  comeback_win: {
+    label: "Comeback From Behind",
+    short: "Comeback",
+    color: "bg-cyan-400",
+    badge: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40",
+  },
+  wild_seesaw: {
+    label: "Chances Both Ways (Seesaw)",
+    short: "Seesaw",
+    color: "bg-purple-400",
+    badge: "bg-purple-500/20 text-purple-300 border-purple-500/40",
+  },
+  threw_winning_game: {
+    label: "Lost / Drew From Winning Position",
+    short: "Threw Lead",
+    color: "bg-rose-500",
+    badge: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+  },
+  crushed_from_start: {
+    label: "Behind Early & Never Recovered",
+    short: "Outplayed Early",
+    color: "bg-orange-400",
+    badge: "bg-orange-500/20 text-orange-300 border-orange-500/40",
+  },
+  close_grind: {
+    label: "Close / Balanced Throughout",
+    short: "Close Grind",
+    color: "bg-sky-400",
+    badge: "bg-sky-500/20 text-sky-300 border-sky-500/40",
+  },
+};
+
+const MISTAKE_BADGES = {
+  blunder: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+  mistake: "bg-orange-500/20 text-orange-300 border-orange-500/40",
+  inaccuracy: "bg-yellow-500/20 text-yellow-300 border-yellow-500/40",
+};
+
+export default function App() {
+  const [data, setData] = useState(null);
+  const [gamesList, setGamesList] = useState({ total: 0, games: [] });
+  const [loading, setLoading] = useState(true);
+  const [gamesLoading, setGamesLoading] = useState(false);
+
+  const [openingHierarchy, setOpeningHierarchy] = useState([]);
+  const [ratingsSummary, setRatingsSummary] = useState(null);
+  const [drillTimeClass, setDrillTimeClass] = useState(null);
+  const [expandedOpeningKey, setExpandedOpeningKey] = useState(null);
+  const [expandedMistakeKey, setExpandedMistakeKey] = useState(null);
+  const [drillChartMode, setDrillChartMode] = useState("daily");
+  const [filters, setFilters] = useState({
+    time_class: "all",
+    color: "all",
+    days: 0,
+    start_date: "",
+    end_date: "",
+    eco_code: "",
+    opening_family: "all",
+    opening_name: "all",
+    my_acc_bucket: "all",
+    opp_acc_bucket: "all",
+    acc_diff_bucket: "all",
+    loss_cause: "all",
+    win_cause: "all",
+    win_termination: "all",
+    game_flow: "all",
+    move_bucket: "all",
+    end_phase: "all",
+    endgame_entry: "all",
+    opp_rating_bucket: "all",
+    accuracy_scale: "chesscom",
+    mistake_move_num: null,
+    mistake_move_san: "",
+    mistake_classification: "all",
+  });
+
+  const [trendMode, setTrendMode] = useState("auto"); // 'auto' | 'game'
+  const [moveQualitySide, setMoveQualitySide] = useState("me"); // 'me' | 'opp'
+  const [gameResultFilter, setGameResultFilter] = useState("all");
+  const [gameSearch, setGameSearch] = useState("");
+  const [pageOffset, setPageOffset] = useState(0);
+  const [selectedGameId, setSelectedGameId] = useState(null);
+  const [chartColors, setChartColors] = useState({});
+
+  const setChartColor = (chartKey, val) => {
+    setChartColors((prev) => ({ ...prev, [chartKey]: val }));
+  };
+
+  const getChartSlice = (chartKey) => {
+    const sel = chartColors[chartKey] || "all";
+    return (data?.by_color && data.by_color[sel]) || data || {};
+  };
+
+  const buildQueryParams = (extra = {}) => {
+    const params = new URLSearchParams({
+      time_class: filters.time_class,
+      color: filters.color,
+      days: String(filters.days),
+      opening_family: filters.opening_family,
+      opening_name: filters.opening_name,
+      my_acc_bucket: filters.my_acc_bucket,
+      opp_acc_bucket: filters.opp_acc_bucket,
+      acc_diff_bucket: filters.acc_diff_bucket,
+      loss_cause: filters.loss_cause,
+      win_cause: filters.win_cause,
+      win_termination: filters.win_termination,
+      game_flow: filters.game_flow,
+      move_bucket: filters.move_bucket,
+      end_phase: filters.end_phase,
+      endgame_entry: filters.endgame_entry,
+      opp_rating_bucket: filters.opp_rating_bucket,
+      accuracy_scale: filters.accuracy_scale,
+      ...extra,
+    });
+    if (filters.start_date) params.set("start_date", filters.start_date);
+    if (filters.end_date) params.set("end_date", filters.end_date);
+    if (filters.eco_code) params.set("eco_code", filters.eco_code);
+    if (filters.mistake_move_num != null) params.set("mistake_move_num", String(filters.mistake_move_num));
+    if (filters.mistake_move_san) params.set("mistake_move_san", filters.mistake_move_san);
+    if (filters.mistake_classification && filters.mistake_classification !== "all") {
+      params.set("mistake_classification", filters.mistake_classification);
+    }
+    return params;
+  };
+
+  const fetchRatingsSummary = async (targetTc = drillTimeClass || "blitz") => {
+    try {
+      const params = new URLSearchParams({
+        color: filters.color,
+        days: String(filters.days),
+        drill_time_class: targetTc,
+      });
+      if (filters.start_date) params.set("start_date", filters.start_date);
+      if (filters.end_date) params.set("end_date", filters.end_date);
+      const res = await fetch(`/api/ratings-summary?${params}`);
+      const json = await res.json();
+      setRatingsSummary(json);
+    } catch (err) {
+      console.error("Failed to fetch ratings summary:", err);
+    }
+  };
+
+  const fetchOpeningsHierarchy = async () => {
+    try {
+      const params = new URLSearchParams({
+        time_class: filters.time_class,
+        color: filters.color,
+        days: String(filters.days),
+      });
+      if (filters.start_date) params.set("start_date", filters.start_date);
+      if (filters.end_date) params.set("end_date", filters.end_date);
+      const res = await fetch(`/api/openings?${params}`);
+      const json = await res.json();
+      setOpeningHierarchy(json.families || []);
+    } catch (err) {
+      console.error("Failed to fetch opening hierarchy:", err);
+    }
+  };
+
+  const fetchInsights = async () => {
+    setLoading(true);
+    try {
+      const res = await fetch(
+        `/api/insights?${buildQueryParams({ trend_granularity: trendMode })}`
+      );
+      const json = await res.json();
+      setData(json);
+    } catch (err) {
+      console.error("Failed to fetch insights:", err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+
+
+  const fetchGames = async (offset = 0) => {
+    setGamesLoading(true);
+    try {
+      const params = buildQueryParams({
+        result: gameResultFilter,
+        limit: "25",
+        offset: String(offset),
+      });
+      if (gameSearch.trim()) params.set("search", gameSearch.trim());
+      const res = await fetch(`/api/games?${params}`);
+      const json = await res.json();
+      setGamesList(json);
+      setPageOffset(offset);
+    } catch (err) {
+      console.error("Failed to fetch games:", err);
+    } finally {
+      setGamesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchRatingsSummary(drillTimeClass || "blitz");
+  }, [filters.color, filters.days, filters.start_date, filters.end_date, filters.accuracy_scale, drillTimeClass]);
+
+  useEffect(() => {
+    fetchOpeningsHierarchy();
+  }, [filters.time_class, filters.color, filters.days, filters.start_date, filters.end_date]);
+
+  useEffect(() => {
+    setChartColors({});
+    fetchInsights();
+  }, [filters, trendMode]);
+
+  useEffect(() => {
+    fetchGames(0);
+  }, [filters, gameResultFilter]);
+
+  const handlePresetClick = (days) => {
+    setFilters((prev) => ({
+      ...prev,
+      days,
+      start_date: "",
+      end_date: "",
+    }));
+  };
+
+  const handleDateChange = (field, value) => {
+    setFilters((prev) => ({
+      ...prev,
+      days: 0,
+      [field]: value,
+    }));
+  };
+
+  const resetAllFilters = () => {
+    setFilters({
+      time_class: "all",
+      color: "all",
+      days: 0,
+      start_date: "",
+      end_date: "",
+      eco_code: "",
+      opening_family: "all",
+      opening_name: "all",
+      my_acc_bucket: "all",
+      opp_acc_bucket: "all",
+      acc_diff_bucket: "all",
+      loss_cause: "all",
+      win_cause: "all",
+      win_termination: "all",
+      game_flow: "all",
+      move_bucket: "all",
+      end_phase: "all",
+      endgame_entry: "all",
+      opp_rating_bucket: "all",
+      accuracy_scale: "chesscom",
+      mistake_move_num: null,
+      mistake_move_san: "",
+      mistake_classification: "all",
+    });
+    setGameResultFilter("all");
+    setGameSearch("");
+  };
+
+  if (!data && loading) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center">
+        Loading Chess Insights...
+      </div>
+    );
+  }
+
+  const {
+    summary,
+    by_hour,
+    openings,
+    move_quality,
+    opp_move_quality,
+    trends,
+    trend_granularity,
+    win_terminations,
+    loss_causes,
+    win_causes,
+    game_flows,
+    end_phase_dist,
+    endgame_entry_dist,
+    opp_rating_dist,
+    opening_mistakes,
+    acc_diff_dist,
+    my_acc_dist,
+    opp_acc_dist,
+    move_count_dist,
+    brilliant_sacrifices,
+    opening_analytics,
+  } = data || {};
+
+  const isCustomRange = Boolean(filters.start_date || filters.end_date);
+  const hasActiveFilters =
+    filters.time_class !== "all" ||
+    filters.color !== "all" ||
+    filters.days !== 0 ||
+    isCustomRange ||
+    Boolean(filters.eco_code) ||
+    filters.opening_family !== "all" ||
+    filters.opening_name !== "all" ||
+    filters.my_acc_bucket !== "all" ||
+    filters.opp_acc_bucket !== "all" ||
+    filters.acc_diff_bucket !== "all" ||
+    filters.loss_cause !== "all" ||
+    filters.win_cause !== "all" ||
+    filters.win_termination !== "all" ||
+    filters.game_flow !== "all" ||
+    filters.move_bucket !== "all" ||
+    filters.end_phase !== "all" ||
+    filters.endgame_entry !== "all" ||
+    filters.opp_rating_bucket !== "all" ||
+    filters.mistake_move_num != null ||
+    Boolean(filters.mistake_move_san) ||
+    (filters.mistake_classification && filters.mistake_classification !== "all") ||
+    gameResultFilter !== "all";
+
+  const selectedFamilyObj = openingHierarchy.find(
+    (f) => f.family === filters.opening_family
+  );
+
+  const totalLosses = (loss_causes || []).reduce((acc, r) => acc + r.count, 0) || 1;
+  const totalWins = (win_causes || []).reduce((acc, r) => acc + r.count, 0) || 1;
+  const totalWinTerms = (win_terminations || []).reduce((acc, r) => acc + r.count, 0) || 1;
+  const totalFlows = (game_flows || []).reduce((acc, r) => acc + r.count, 0) || 1;
+  const avgDiff = summary?.avg_acc_diff;
+  const activeMoveQuality = moveQualitySide === "me" ? move_quality : opp_move_quality;
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-6 font-sans">
+      <div className="max-w-7xl mx-auto space-y-6">
+        {/* Header & Multi-Control Filter Bar */}
+        <header className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight text-emerald-400">
+                Chess Insights
+              </h1>
+              <p className="text-xs text-slate-400">
+                {summary?.analyzed_games ?? 0} of {summary?.total_games ?? 0} games analyzed with Stockfish
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <select
+                value={filters.time_class}
+                onChange={(e) => setFilters({ ...filters, time_class: e.target.value })}
+                className="bg-slate-800 border border-slate-700 text-sm rounded-lg px-3 py-2 focus:outline-none"
+              >
+                <option value="all">All Time Controls</option>
+                <option value="bullet">Bullet</option>
+                <option value="blitz">Blitz</option>
+                <option value="rapid">Rapid</option>
+                <option value="daily">Daily</option>
+              </select>
+
+              <select
+                value={filters.color}
+                onChange={(e) => setFilters({ ...filters, color: e.target.value })}
+                className="bg-slate-800 border border-slate-700 text-sm rounded-lg px-3 py-2 focus:outline-none"
+              >
+                <option value="all">White & Black</option>
+                <option value="white">White Only</option>
+                <option value="black">Black Only</option>
+              </select>
+
+              {hasActiveFilters && (
+                <button
+                  onClick={resetAllFilters}
+                  className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-medium px-3 py-2 rounded-lg transition cursor-pointer"
+                >
+                  <FilterX className="w-3.5 h-3.5" />
+                  Reset Filters
+                </button>
+              )}
+
+              <button
+                onClick={() => {
+                  fetchInsights();
+                  fetchGames(pageOffset);
+                  fetchRatingsSummary(drillTimeClass || "blitz");
+                }}
+                className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium px-3 py-2 rounded-lg transition cursor-pointer"
+                title="Refresh live progress from Postgres"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          {/* Date Controls & Two-Level Opening Dropdowns Row */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800/80">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-slate-400 flex items-center gap-1 mr-1">
+                <Calendar className="w-3.5 h-3.5" /> Range:
+              </span>
+              <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700">
+                {DATE_PRESETS.map((p) => {
+                  const active = !isCustomRange && filters.days === p.days;
+                  return (
+                    <button
+                      key={p.label}
+                      onClick={() => handlePresetClick(p.days)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition cursor-pointer ${
+                        active
+                          ? "bg-emerald-600 text-white"
+                          : "text-slate-300 hover:text-white"
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1.5 ml-2">
+                <input
+                  type="date"
+                  value={filters.start_date}
+                  onChange={(e) => handleDateChange("start_date", e.target.value)}
+                  className="bg-slate-800 border border-slate-700 text-xs text-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none"
+                  aria-label="Start date"
+                />
+                <span className="text-slate-500 text-xs">to</span>
+                <input
+                  type="date"
+                  value={filters.end_date}
+                  onChange={(e) => handleDateChange("end_date", e.target.value)}
+                  className="bg-slate-800 border border-slate-700 text-xs text-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none"
+                  aria-label="End date"
+                />
+              </div>
+            </div>
+
+            {/* Hierarchical Opening Family & Sub-Variation Dropdowns */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-slate-400">Opening:</span>
+              <select
+                value={filters.opening_family}
+                onChange={(e) =>
+                  setFilters({
+                    ...filters,
+                    opening_family: e.target.value,
+                    opening_name: "all",
+                    eco_code: "",
+                  })
+                }
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 max-w-[230px] focus:outline-none"
+                aria-label="Main Opening Family"
+              >
+                <option value="all">
+                  All Opening Families ({openingHierarchy.length})
+                </option>
+                {openingHierarchy.map((fam) => (
+                  <option key={fam.family} value={fam.family}>
+                    {fam.family} ({fam.games} · {fam.win_pct}% W)
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filters.opening_name}
+                disabled={!selectedFamilyObj}
+                onChange={(e) =>
+                  setFilters({
+                    ...filters,
+                    opening_name: e.target.value,
+                    eco_code: "",
+                  })
+                }
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 max-w-[290px] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
+                aria-label="Opening Sub-Variation"
+                title={
+                  selectedFamilyObj
+                    ? "Filter by specific variation"
+                    : "Select an opening family first"
+                }
+              >
+                <option value="all">
+                  {selectedFamilyObj
+                    ? `All ${selectedFamilyObj.family} Variations (${selectedFamilyObj.variations.length})`
+                    : "Select a family first..."}
+                </option>
+                {selectedFamilyObj &&
+                  selectedFamilyObj.variations.map((v) => (
+                    <option key={v.opening_name} value={v.opening_name}>
+                      {v.eco_code ? `[${v.eco_code}] ` : ""}
+                      {v.opening_name} ({v.games} · {v.win_pct}% W)
+                    </option>
+                  ))}
+              </select>
+
+              {(filters.opening_family !== "all" ||
+                filters.opening_name !== "all" ||
+                filters.eco_code) && (
+                <button
+                  onClick={() =>
+                    setFilters({
+                      ...filters,
+                      opening_family: "all",
+                      opening_name: "all",
+                      eco_code: "",
+                    })
+                  }
+                  className="flex items-center gap-1 bg-amber-500/20 border border-amber-500/40 text-amber-300 px-2 py-1.5 rounded-lg cursor-pointer hover:bg-amber-500/30"
+                  title="Clear opening filter"
+                >
+                  <FilterX className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Accuracy Buckets & Win/Loss Reason Filter Row */}
+          <div className="flex flex-wrap items-center gap-3 pt-3 border-t border-slate-800/80 text-xs">
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">My Acc:</span>
+              <select
+                value={filters.my_acc_bucket}
+                onChange={(e) => setFilters({ ...filters, my_acc_bucket: e.target.value })}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                {ACC_BUCKETS.map((b) => (
+                  <option key={b.value} value={b.value}>{b.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Opp Acc:</span>
+              <select
+                value={filters.opp_acc_bucket}
+                onChange={(e) => setFilters({ ...filters, opp_acc_bucket: e.target.value })}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                {ACC_BUCKETS.map((b) => (
+                  <option key={b.value} value={b.value}>{b.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Acc Diff:</span>
+              <select
+                value={filters.acc_diff_bucket}
+                onChange={(e) => setFilters({ ...filters, acc_diff_bucket: e.target.value })}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                {DIFF_BUCKETS.map((b) => (
+                  <option key={b.value} value={b.value}>{b.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Win Reason:</span>
+              <select
+                value={filters.win_cause}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setFilters({ ...filters, win_cause: val, loss_cause: "all" });
+                  if (val !== "all") setGameResultFilter("win");
+                }}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                <option value="all">All</option>
+                <option value="opp_blunder">Opponent Blundered</option>
+                <option value="opp_mistake">Opponent Mistake (No Blunder)</option>
+                <option value="outplayed">Outplayed Opponent</option>
+                <option value="opp_timeout_clean">Opponent Flagged</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Win Method:</span>
+              <select
+                value={filters.win_termination}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setFilters({ ...filters, win_termination: val, loss_cause: "all" });
+                  if (val !== "all") setGameResultFilter("win");
+                }}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                <option value="all">All</option>
+                <option value="checkmated">Checkmate</option>
+                <option value="resigned">Resignation</option>
+                <option value="timeout">Timeout</option>
+                <option value="abandoned">Abandoned</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Loss Reason:</span>
+              <select
+                value={filters.loss_cause}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setFilters({ ...filters, loss_cause: val, win_cause: "all", win_termination: "all" });
+                  if (val !== "all") setGameResultFilter("loss");
+                }}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                <option value="all">All</option>
+                <option value="blunder">Lost due to Blunder</option>
+                <option value="mistake">Lost due to Mistake</option>
+                <option value="outplayed">Outplayed</option>
+                <option value="timeout_clean">Lost on Time</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Game Dynamics:</span>
+              <select
+                value={filters.game_flow}
+                onChange={(e) => setFilters({ ...filters, game_flow: e.target.value })}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                <option value="all">All Game Types</option>
+                <option value="wire_to_wire_win">Took Lead & Never Let Go</option>
+                <option value="comeback_win">Comeback From Behind</option>
+                <option value="wild_seesaw">Chances Both Ways</option>
+                <option value="threw_winning_game">Lost/Drew From Winning Pos</option>
+                <option value="crushed_from_start">Behind Early & Lost</option>
+                <option value="close_grind">Close / Balanced Throughout</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Moves:</span>
+              <select
+                value={filters.move_bucket}
+                onChange={(e) => setFilters({ ...filters, move_bucket: e.target.value })}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                {MOVE_BUCKETS.map((b) => (
+                  <option key={b.value} value={b.value}>{b.label}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Ended Phase:</span>
+              <select
+                value={filters.end_phase}
+                onChange={(e) => setFilters({ ...filters, end_phase: e.target.value })}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                <option value="all">All Phases</option>
+                <option value="opening">Opening</option>
+                <option value="middlegame">Middlegame</option>
+                <option value="endgame">Endgame</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Endgame Entry:</span>
+              <select
+                value={filters.endgame_entry}
+                onChange={(e) => setFilters({ ...filters, endgame_entry: e.target.value })}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                <option value="all">All Entries</option>
+                <option value="winning">Winning (≥ +1.0)</option>
+                <option value="level">Level (-1.0 to +1.0)</option>
+                <option value="behind">Behind (≤ -1.0)</option>
+              </select>
+            </div>
+
+            {opp_rating_dist && opp_rating_dist.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-400">Opp Rating:</span>
+                <select
+                  value={filters.opp_rating_bucket}
+                  onChange={(e) => setFilters({ ...filters, opp_rating_bucket: e.target.value })}
+                  className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+                >
+                  <option value="all">All Ratings</option>
+                  {opp_rating_dist.map((b) => (
+                    <option key={b.filter_key} value={b.filter_key}>
+                      {b.bucket} ({b.games})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Accuracy Scale:</span>
+              <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setFilters({ ...filters, accuracy_scale: "chesscom" })}
+                  className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                    filters.accuracy_scale === "chesscom"
+                      ? "bg-emerald-600 text-white"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Chess.com (CAPS2)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilters({ ...filters, accuracy_scale: "lichess" })}
+                  className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                    filters.accuracy_scale === "lichess"
+                      ? "bg-sky-600 text-white"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Lichess Win%
+                </button>
+              </div>
+            </div>
+
+            {(filters.mistake_move_num != null || filters.mistake_move_san) && (
+              <div className="flex items-center gap-1.5 bg-rose-500/15 border border-rose-500/40 text-rose-200 px-2.5 py-1 rounded-lg">
+                <span className="text-[11px]">Opening Move Filter:</span>
+                <span className="font-mono font-bold">
+                  {filters.mistake_move_num != null
+                    ? `${filters.mistake_move_num}.${filters.color === "black" ? ".." : ""} `
+                    : ""}
+                  {filters.mistake_move_san}
+                </span>
+                {filters.mistake_classification && filters.mistake_classification !== "all" && (
+                  <span className="capitalize text-[11px] text-rose-300">
+                    ({filters.mistake_classification})
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFilters({
+                      ...filters,
+                      mistake_move_num: null,
+                      mistake_move_san: "",
+                      mistake_classification: "all",
+                    })
+                  }
+                  className="ml-1 text-rose-300 hover:text-white cursor-pointer"
+                  title="Clear opening mistake move filter"
+                >
+                  <FilterX className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        </header>
+
+        {/* Current Ratings by Time Control Panel + Interactive Drill-Down */}
+        {ratingsSummary?.cards && (
+          <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Trophy className="w-4 h-4 text-amber-400" />
+                <h2 className="text-sm font-semibold text-slate-200">
+                  Current Ratings by Time Control
+                </h2>
+                <span className="text-xs text-slate-400">
+                  · Click any card to inspect streaks & period rating trajectory
+                </span>
+              </div>
+              {drillTimeClass && (
+                <button
+                  onClick={() => setDrillTimeClass(null)}
+                  className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
+                >
+                  Close Drill-Down <ChevronUp className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {ratingsSummary.cards.map((card) => {
+                const isDrilled = drillTimeClass === card.time_class;
+                const isFiltered = filters.time_class === card.time_class;
+                const delta = card.period_rating_change ?? 0;
+                const tcIcons = {
+                  bullet: <Zap className="w-4 h-4 text-amber-400" />,
+                  blitz: <Flame className="w-4 h-4 text-orange-400" />,
+                  rapid: <Timer className="w-4 h-4 text-emerald-400" />,
+                  daily: <CalendarDays className="w-4 h-4 text-sky-400" />,
+                };
+
+                return (
+                  <div
+                    key={card.time_class}
+                    onClick={() => {
+                      const nextTc = isDrilled ? null : card.time_class;
+                      setDrillTimeClass(nextTc);
+                      setFilters((prev) => ({
+                        ...prev,
+                        time_class: nextTc ? nextTc : "all",
+                      }));
+                    }}
+                    className={`p-3.5 rounded-xl border transition cursor-pointer ${
+                      isDrilled
+                        ? "bg-slate-800 border-emerald-500 ring-1 ring-emerald-500/40"
+                        : "bg-slate-800/50 border-slate-800 hover:bg-slate-800"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1.5">
+                      <div className="flex items-center gap-1.5">
+                        {tcIcons[card.time_class]}
+                        <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                          {card.time_class}
+                        </span>
+                      </div>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setFilters((prev) => ({
+                            ...prev,
+                            time_class: isFiltered ? "all" : card.time_class,
+                          }));
+                        }}
+                        className={`text-[10px] px-2 py-0.5 rounded border font-medium transition cursor-pointer ${
+                          isFiltered
+                            ? "bg-emerald-600 text-white border-emerald-500"
+                            : "bg-slate-900/80 text-slate-400 border-slate-700 hover:text-slate-200"
+                        }`}
+                        title="Filter entire dashboard to this time control"
+                      >
+                        {isFiltered ? "Filtered" : "Filter"}
+                      </button>
+                    </div>
+
+                    <div className="flex items-baseline justify-between">
+                      <div className="text-2xl font-bold font-mono text-slate-100">
+                        {card.current_rating ?? "—"}
+                      </div>
+                      {card.period_games > 0 && (
+                        <span
+                          className={`text-xs font-mono font-bold flex items-center gap-0.5 ${
+                            delta > 0
+                              ? "text-emerald-400"
+                              : delta < 0
+                              ? "text-rose-400"
+                              : "text-slate-400"
+                          }`}
+                        >
+                          {delta > 0 ? (
+                            <TrendingUp className="w-3.5 h-3.5" />
+                          ) : delta < 0 ? (
+                            <TrendingDown className="w-3.5 h-3.5" />
+                          ) : null}
+                          {delta > 0 ? `+${delta}` : delta}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between text-[11px] text-slate-400 mt-1.5 pt-1.5 border-t border-slate-700/60">
+                      <span>Peak: {card.peak_rating ?? "—"}</span>
+                      <span>
+                        {card.period_games} games ({card.period_wins}W/{card.period_losses}L)
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between text-[11px] mt-1">
+                      <span className="text-slate-400">
+                        Best Streak:{" "}
+                        <span className="text-emerald-400 font-mono font-semibold">
+                          {card.longest_win_streak}W
+                        </span>{" "}
+                        /{" "}
+                        <span className="text-rose-400 font-mono font-semibold">
+                          {card.longest_loss_streak}L
+                        </span>
+                      </span>
+                      <span className="flex items-center gap-0.5 text-slate-400">
+                        Details{" "}
+                        {isDrilled ? (
+                          <ChevronUp className="w-3 h-3" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3" />
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Expandable Drill-Down Drawer for Selected Time Control */}
+            {drillTimeClass && (() => {
+              const activeCard = ratingsSummary.cards.find(
+                (c) => c.time_class === drillTimeClass
+              );
+              const drillData =
+                drillChartMode === "daily"
+                  ? ratingsSummary.drill?.daily_series || []
+                  : ratingsSummary.drill?.recent_games || [];
+
+              if (!activeCard) return null;
+              const delta = activeCard.period_rating_change ?? 0;
+
+              return (
+                <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-emerald-400 uppercase tracking-wide">
+                        {activeCard.time_class} Period Drill-Down
+                      </h3>
+                      <p className="text-xs text-slate-400">
+                        Start Rating:{" "}
+                        <span className="font-mono text-slate-200">
+                          {activeCard.period_start_rating ?? "—"}
+                        </span>{" "}
+                        → Current:{" "}
+                        <span className="font-mono text-slate-200">
+                          {activeCard.period_end_rating ?? "—"}
+                        </span>{" "}
+                        · Period Range:{" "}
+                        <span className="font-mono text-slate-300">
+                          {activeCard.period_low_rating ?? "—"} –{" "}
+                          {activeCard.period_peak_rating ?? "—"}
+                        </span>
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700 text-xs">
+                        <button
+                          onClick={() => setDrillChartMode("daily")}
+                          className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                            drillChartMode === "daily"
+                              ? "bg-emerald-600 text-white"
+                              : "text-slate-300 hover:text-white"
+                          }`}
+                        >
+                          Daily Closing Rating
+                        </button>
+                        <button
+                          onClick={() => setDrillChartMode("games")}
+                          className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                            drillChartMode === "games"
+                              ? "bg-emerald-600 text-white"
+                              : "text-slate-300 hover:text-white"
+                          }`}
+                        >
+                          Last 100 Games
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Streaks & Period Change Metrics */}
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+                    <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+                      <div className="text-slate-400">Period Net Change</div>
+                      <div
+                        className={`text-xl font-bold font-mono mt-0.5 ${
+                          delta > 0
+                            ? "text-emerald-400"
+                            : delta < 0
+                            ? "text-rose-400"
+                            : "text-slate-200"
+                        }`}
+                      >
+                        {delta > 0 ? `+${delta}` : delta}
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        {activeCard.period_games} games played
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+                      <div className="text-slate-400">Longest Win Streak</div>
+                      <div className="text-xl font-bold font-mono text-emerald-400 mt-0.5">
+                        {activeCard.longest_win_streak} wins
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        In selected period
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+                      <div className="text-slate-400">Longest Loss Streak</div>
+                      <div className="text-xl font-bold font-mono text-rose-400 mt-0.5">
+                        {activeCard.longest_loss_streak} losses
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        In selected period
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+                      <div className="text-slate-400">Current Active Streak</div>
+                      <div
+                        className={`text-xl font-bold font-mono mt-0.5 ${
+                          activeCard.current_streak_type === "win"
+                            ? "text-emerald-400"
+                            : activeCard.current_streak_type === "loss"
+                            ? "text-rose-400"
+                            : "text-slate-300"
+                        }`}
+                      >
+                        {activeCard.current_streak_count > 0
+                          ? `${activeCard.current_streak_count}${
+                              activeCard.current_streak_type === "win" ? "W" : "L"
+                            }`
+                          : "0 (Draw)"}
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        Latest streak
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+                      <div className="text-slate-400">Period Win Rate & Acc</div>
+                      <div className="text-xl font-bold font-mono text-sky-400 mt-0.5">
+                        {activeCard.period_win_rate}%
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        Avg Acc: {activeCard.period_avg_acc ?? "—"}%
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Drill-down Rating Line Chart */}
+                  {drillData.length > 0 ? (
+                    <ResponsiveContainer width="100%" height={210}>
+                      <ComposedChart
+                        data={drillData}
+                        onClick={(e) => {
+                          const gid = e?.activePayload?.[0]?.payload?.game_id;
+                          if (gid) setSelectedGameId(gid);
+                        }}
+                      >
+                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                        <XAxis
+                          dataKey={drillChartMode === "daily" ? "date" : "label"}
+                          stroke="#94a3b8"
+                          fontSize={11}
+                        />
+                        <YAxis domain={["auto", "auto"]} stroke="#38bdf8" fontSize={11} />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: "#0f172a",
+                            borderColor: "#334155",
+                            fontSize: "12px",
+                          }}
+                          labelFormatter={(label, payload) => {
+                            const row = payload?.[0]?.payload;
+                            if (!row) return label;
+                            if (row.game_id) {
+                              return `${row.full_date} · ${row.result?.toUpperCase()} (${
+                                row.opening_name || ""
+                              })`;
+                            }
+                            return `${row.date} (${row.games} games: ${row.wins}W / ${row.draws}D / ${row.losses}L)`;
+                          }}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="rating"
+                          name={
+                            drillChartMode === "daily"
+                              ? "Day Closing Rating"
+                              : "Game Rating"
+                          }
+                          stroke="#38bdf8"
+                          fill="#38bdf822"
+                          strokeWidth={2.5}
+                          dot={drillChartMode === "games" ? { r: 2.5, fill: "#38bdf8" } : false}
+                          activeDot={{ r: 5 }}
+                        />
+                      </ComposedChart>
+                    </ResponsiveContainer>
+                  ) : (
+                    <div className="py-10 text-center text-xs text-slate-500">
+                      No rated games in this time control for the selected date range.
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-slate-800/80">
+                    {/* Time-Control Scoped Charts & Brilliant Sacrifices Hub */}
+        <section className="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
+            <div>
+              <h2 className="text-lg font-bold text-slate-100">
+                Performance Charts & Brilliant Sacrifices
+              </h2>
+              <p className="text-xs text-slate-400">
+                Scoped to a single time control so ratings and trends stay meaningful · Openings & Games Explorer filter independently below
+              </p>
+            </div>
+
+                      </div>
+
+          {/* Row 1: Accuracy & Closing Rating Trend + Move Quality by Phase */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <div>
+                  <h3 className="text-base font-semibold text-slate-200">
+                    Accuracy & Closing Rating ({activeCard.time_class.toUpperCase()} ·{" "}
+                    {trend_granularity === "game"
+                      ? "Game-by-Game"
+                      : trend_granularity === "day"
+                      ? "Daily"
+                      : "Weekly"}
+                    )
+                  </h3>
+                  {trend_granularity === "game" && (
+                    <p className="text-[11px] text-slate-400">
+                      Showing up to 250 most recent matching games · Click any point to replay
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <ChartColorToggle
+                    value={chartColors.trends || "all"}
+                    onChange={(v) => setChartColor("trends", v)}
+                    globalColor={filters.color}
+                  />
+                  <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700 text-xs">
+                  <button
+                    onClick={() => setTrendMode("auto")}
+                    className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                      trendMode === "auto"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    {trend_granularity === "day" ? "By Day" : "By Period"}
+                  </button>
+                  <button
+                    onClick={() => setTrendMode("game")}
+                    className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                      trendMode === "game"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    Game-by-Game
+                  </button>
+                  </div>
+                </div>
+              </div>
+
+              <ResponsiveContainer width="100%" height={280}>
+                <ComposedChart
+                  data={getChartSlice("trends").trends || []}
+                  onClick={(e) => {
+                    const clickedGameId = e?.activePayload?.[0]?.payload?.game_id;
+                    if (clickedGameId) {
+                      setSelectedGameId(clickedGameId);
+                    }
+                  }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                  <XAxis dataKey="label" stroke="#94a3b8" fontSize={11} />
+                  <YAxis yAxisId="left" domain={[40, 100]} stroke="#10b981" fontSize={12} />
+                  <YAxis yAxisId="right" orientation="right" domain={["auto", "auto"]} stroke="#94a3b8" fontSize={12} />
+                  <Tooltip
+                    contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }}
+                    labelFormatter={(label, payload) => {
+                      const row = payload?.[0]?.payload;
+                      if (!row) return label;
+                      if (row.game_id) {
+                        return `${row.full_date} · ${row.result?.toUpperCase()} (${row.opening_name || ""})`;
+                      }
+                      return `${row.full_date} (${row.games} games · Closing Rating)`;
+                    }}
+                  />
+                  <Legend />
+                  <Area
+                    yAxisId="left"
+                    type="monotone"
+                    dataKey="accuracy"
+                    name="My Accuracy %"
+                    fill="#10b98133"
+                    stroke="#10b981"
+                    strokeWidth={2}
+                    dot={trend_granularity === "game" ? { r: 2.5, fill: "#10b981" } : false}
+                    activeDot={{ r: 5 }}
+                  />
+                  <Line
+                    yAxisId="left"
+                    type="monotone"
+                    dataKey="opp_accuracy"
+                    name="Opponent Accuracy %"
+                    stroke="#f43f5e"
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                  <Line
+                    yAxisId="right"
+                    type="monotone"
+                    dataKey="rating"
+                    name="Closing Rating"
+                    stroke="#38bdf8"
+                    strokeDasharray="4 4"
+                    strokeWidth={1.5}
+                    dot={trend_granularity === "game" ? { r: 2, fill: "#38bdf8" } : false}
+                  />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <h3 className="text-base font-semibold text-slate-200">
+                  Move Quality by Game Phase (%)
+                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <ChartColorToggle
+                    value={chartColors.move_quality || "all"}
+                    onChange={(v) => setChartColor("move_quality", v)}
+                    globalColor={filters.color}
+                  />
+                  <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700 text-xs">
+                  <button
+                    onClick={() => setMoveQualitySide("me")}
+                    className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                      moveQualitySide === "me"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    My Moves
+                  </button>
+                  <button
+                    onClick={() => setMoveQualitySide("opp")}
+                    className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                      moveQualitySide === "opp"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    Opponent Moves
+                  </button>
+                  </div>
+                </div>
+              </div>
+
+              <ResponsiveContainer width="100%" height={280}>
+                <BarChart
+                  data={
+                    moveQualitySide === "me"
+                      ? getChartSlice("move_quality").move_quality || []
+                      : getChartSlice("move_quality").opp_move_quality || []
+                  }
+                  layout="vertical"
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                  <XAxis type="number" domain={[0, 100]} stroke="#94a3b8" fontSize={12} />
+                  <YAxis type="category" dataKey="phase" stroke="#94a3b8" fontSize={12} width={90} />
+                  <Tooltip contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }} />
+                  <Legend />
+                  <Bar dataKey="brilliant" stackId="a" name="Brilliant" fill="#22d3ee" />
+                  <Bar dataKey="great" stackId="a" name="Great" fill="#3b82f6" />
+                  <Bar dataKey="best" stackId="a" name="Best" fill="#10b981" />
+                  <Bar dataKey="good" stackId="a" name="Good" fill="#38bdf8" />
+                  <Bar dataKey="inaccuracy" stackId="a" name="Inaccuracy" fill="#facc15" />
+                  <Bar dataKey="mistake" stackId="a" name="Mistake" fill="#fb923c" />
+                  <Bar dataKey="blunder" stackId="a" name="Blunder" fill="#ef4444" />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          {/* Brilliant Sacrifices Tracker */}
+          {(() => {
+            const sacList = getChartSlice("brilliant_sacrifices").brilliant_sacrifices || [];
+            return (
+          <ChartCard
+            title={`Brilliant Sacrifices (${sacList.length} found · Click any move to replay)`}
+            headerRight={
+              <ChartColorToggle
+                value={chartColors.brilliant_sacrifices || "all"}
+                onChange={(v) => setChartColor("brilliant_sacrifices", v)}
+                globalColor={filters.color}
+              />
+            }
+          >
+            {sacList.length === 0 ? (
+              <p className="text-sm text-slate-500 py-4 text-center">
+                No brilliant sacrifice moves detected for this filter selection yet.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {sacList.slice(0, 9).map((sac, i) => (
+                  <div
+                    key={`${sac.game_id}-${sac.ply}-${i}`}
+                    onClick={() => setSelectedGameId(sac.game_id)}
+                    className="p-3 rounded-xl bg-slate-800/60 hover:bg-slate-800 border border-cyan-500/30 hover:border-cyan-400/60 transition cursor-pointer flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-cyan-500/20 text-cyan-300 border border-cyan-400/40">
+                          !! {sac.move_num}.{sac.player_color === "black" ? ".." : ""} {sac.move_san}
+                        </span>
+                        <span className="text-[11px] capitalize text-slate-400">
+                          {sac.phase}
+                        </span>
+                        <span
+                          className={`text-[10px] uppercase font-semibold ${
+                            sac.result === "win"
+                              ? "text-emerald-400"
+                              : sac.result === "loss"
+                              ? "text-rose-400"
+                              : "text-slate-400"
+                          }`}
+                        >
+                          {sac.result}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-300 truncate mt-1">
+                        {sac.opening_name || "Unknown Opening"}
+                      </div>
+                    </div>
+                    <div className="text-right font-mono text-xs shrink-0">
+                      <div className="text-cyan-300 font-semibold">
+                        -{sac.win_pct_drop}% drop
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        {new Date(sac.played_at).toLocaleDateString()}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </ChartCard>
+            );
+          })()}
+
+          {/* Row 2: Why I Won, Win Outcomes, & Why I Lost */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {(() => {
+              const localWinCauses = getChartSlice("win_causes").win_causes || [];
+              const localTotalWins = localWinCauses.reduce((acc, r) => acc + r.count, 0) || 1;
+              return (
+            <ChartCard
+              title="Why I Won (Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.win_causes || "all"}
+                  onChange={(v) => setChartColor("win_causes", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              <div className="space-y-2.5">
+                {localWinCauses.length === 0 ? (
+                  <p className="text-sm text-slate-500 py-8 text-center">
+                    No wins in the selected filter range.
+                  </p>
+                ) : (
+                  localWinCauses.map((wc) => {
+                    const meta = WIN_CAUSE_META[wc.cause] || {
+                      label: wc.cause,
+                      color: "bg-slate-500",
+                    };
+                    const pct = Math.round((1000 * wc.count) / localTotalWins) / 10;
+                    const isSelected = filters.win_cause === wc.cause;
+                    return (
+                      <div
+                        key={wc.cause}
+                        onClick={() => {
+                          const next = isSelected ? "all" : wc.cause;
+                          setFilters({ ...filters, win_cause: next, loss_cause: "all" });
+                          if (next !== "all") setGameResultFilter("win");
+                        }}
+                        className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                          isSelected
+                            ? "bg-slate-800 border-emerald-500"
+                            : "bg-slate-800/50 border-slate-800 hover:bg-slate-800"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-xs mb-1.5">
+                          <span className="font-medium text-slate-200">{meta.label}</span>
+                          <span className="font-mono text-slate-300">
+                            {wc.count} ({pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                          <div className={`h-full ${meta.color}`} style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </ChartCard>
+              );
+            })()}
+
+            {(() => {
+              const localWinTerms = getChartSlice("win_terminations").win_terminations || [];
+              const localTotalWinTerms = localWinTerms.reduce((acc, r) => acc + r.count, 0) || 1;
+              return (
+            <ChartCard
+              title="Win Outcomes (Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.win_terminations || "all"}
+                  onChange={(v) => setChartColor("win_terminations", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              <div className="space-y-2.5">
+                {localWinTerms.length === 0 ? (
+                  <p className="text-sm text-slate-500 py-8 text-center">
+                    No wins in the selected filter range.
+                  </p>
+                ) : (
+                  localWinTerms.map((wt) => {
+                    const meta = WIN_TERM_META[wt.method] || {
+                      label: wt.method,
+                      color: "bg-slate-500",
+                    };
+                    const pct = Math.round((1000 * wt.count) / localTotalWinTerms) / 10;
+                    const isSelected = filters.win_termination === wt.method;
+                    return (
+                      <div
+                        key={wt.method}
+                        onClick={() => {
+                          const next = isSelected ? "all" : wt.method;
+                          setFilters({ ...filters, win_termination: next, loss_cause: "all" });
+                          if (next !== "all") setGameResultFilter("win");
+                        }}
+                        className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                          isSelected
+                            ? "bg-slate-800 border-emerald-500"
+                            : "bg-slate-800/50 border-slate-800 hover:bg-slate-800"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-xs mb-1.5">
+                          <span className="font-medium text-slate-200">{meta.label}</span>
+                          <span className="font-mono text-slate-300">
+                            {wt.count} ({pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                          <div className={`h-full ${meta.color}`} style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </ChartCard>
+              );
+            })()}
+
+            {(() => {
+              const localLossCauses = getChartSlice("loss_causes").loss_causes || [];
+              const localTotalLosses = localLossCauses.reduce((acc, r) => acc + r.count, 0) || 1;
+              return (
+            <ChartCard
+              title="Why I Lost (Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.loss_causes || "all"}
+                  onChange={(v) => setChartColor("loss_causes", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              <div className="space-y-2.5">
+                {localLossCauses.length === 0 ? (
+                  <p className="text-sm text-slate-500 py-8 text-center">
+                    No losses in the selected filter range.
+                  </p>
+                ) : (
+                  localLossCauses.map((lc) => {
+                    const meta = LOSS_CAUSE_META[lc.cause] || {
+                      label: lc.cause,
+                      color: "bg-slate-500",
+                    };
+                    const pct = Math.round((1000 * lc.count) / localTotalLosses) / 10;
+                    const isSelected = filters.loss_cause === lc.cause;
+                    return (
+                      <div
+                        key={lc.cause}
+                        onClick={() => {
+                          const next = isSelected ? "all" : lc.cause;
+                          setFilters({
+                            ...filters,
+                            loss_cause: next,
+                            win_cause: "all",
+                            win_termination: "all",
+                          });
+                          if (next !== "all") setGameResultFilter("loss");
+                        }}
+                        className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                          isSelected
+                            ? "bg-slate-800 border-emerald-500"
+                            : "bg-slate-800/50 border-slate-800 hover:bg-slate-800"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-xs mb-1.5">
+                          <span className="font-medium text-slate-200">{meta.label}</span>
+                          <span className="font-mono text-slate-300">
+                            {lc.count} ({pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                          <div className={`h-full ${meta.color}`} style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </ChartCard>
+              );
+            })()}
+          </div>
+
+          {/* Row 2B: Game Dynamics & Lead Trajectory Breakdown */}
+          {(() => {
+            const localFlows = getChartSlice("game_flows").game_flows || [];
+            const localTotalFlows = localFlows.reduce((acc, r) => acc + r.count, 0) || 1;
+            return (
+          <ChartCard
+            title="Game Dynamics & Lead Trajectory (Click to filter)"
+            headerRight={
+              <ChartColorToggle
+                value={chartColors.game_flows || "all"}
+                onChange={(v) => setChartColor("game_flows", v)}
+                globalColor={filters.color}
+              />
+            }
+          >
+            {localFlows.length === 0 ? (
+              <p className="text-sm text-slate-500 py-6 text-center">
+                No analyzed games available for game dynamics breakdown.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {localFlows.map((gf) => {
+                  const meta = GAME_FLOW_META[gf.flow] || {
+                    label: gf.flow,
+                    color: "bg-slate-500",
+                  };
+                  const pct = Math.round((1000 * gf.count) / localTotalFlows) / 10;
+                  const isSelected = filters.game_flow === gf.flow;
+                  return (
+                    <div
+                      key={gf.flow}
+                      onClick={() =>
+                        setFilters((prev) => ({
+                          ...prev,
+                          game_flow: isSelected ? "all" : gf.flow,
+                        }))
+                      }
+                      className={`p-3 rounded-xl border transition cursor-pointer ${
+                        isSelected
+                          ? "bg-slate-800 border-emerald-500"
+                          : "bg-slate-800/50 border-slate-800 hover:bg-slate-800"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs mb-1">
+                        <span className="font-semibold text-slate-200">{meta.label}</span>
+                        <span className="font-mono text-slate-300">
+                          {gf.count} ({pct}%)
+                        </span>
+                      </div>
+                      <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden mb-1.5">
+                        <div className={`h-full ${meta.color}`} style={{ width: `${pct}%` }} />
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-mono">
+                        {gf.wins}W · {gf.draws}D · {gf.losses}L
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </ChartCard>
+            );
+          })()}
+
+          {/* Row 3A: 10% Accuracy Bucket Charts */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <ChartCard
+              title="Games & Win Rate by My Accuracy (10% Buckets · Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.my_acc_dist || "all"}
+                  onChange={(v) => setChartColor("my_acc_dist", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              <ResponsiveContainer width="100%" height={260}>
+                <ComposedChart
+                  data={getChartSlice("my_acc_dist").my_acc_dist || []}
+                  onClick={(e) => {
+                    const key = e?.activePayload?.[0]?.payload?.filter_key;
+                    if (key) {
+                      setFilters((prev) => ({
+                        ...prev,
+                        my_acc_bucket: prev.my_acc_bucket === key ? "all" : key,
+                      }));
+                    }
+                  }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                  <XAxis dataKey="bucket" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="left" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="right" orientation="right" domain={[0, 100]} stroke="#10b981" fontSize={12} />
+                  <Tooltip
+                    contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }}
+                    formatter={(value, name, props) => {
+                      if (name === "Games") {
+                        const { wins, draws, losses } = props.payload;
+                        return [`${value} (${wins}W / ${draws}D / ${losses}L)`, name];
+                      }
+                      return [`${value}%`, name];
+                    }}
+                  />
+                  <Legend />
+                  <Bar
+                    yAxisId="left"
+                    dataKey="games"
+                    name="Games"
+                    fill="#0ea5e9"
+                    radius={[4, 4, 0, 0]}
+                    className="cursor-pointer"
+                  />
+                  <Line
+                    yAxisId="right"
+                    type="monotone"
+                    dataKey="win_pct"
+                    name="My Win %"
+                    stroke="#10b981"
+                    strokeWidth={2.5}
+                    dot={{ r: 3.5, fill: "#10b981" }}
+                  />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </ChartCard>
+
+            <ChartCard
+              title="Games & Win Rate by Opponent Accuracy (10% Buckets · Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.opp_acc_dist || "all"}
+                  onChange={(v) => setChartColor("opp_acc_dist", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              <ResponsiveContainer width="100%" height={260}>
+                <ComposedChart
+                  data={getChartSlice("opp_acc_dist").opp_acc_dist || []}
+                  onClick={(e) => {
+                    const key = e?.activePayload?.[0]?.payload?.filter_key;
+                    if (key) {
+                      setFilters((prev) => ({
+                        ...prev,
+                        opp_acc_bucket: prev.opp_acc_bucket === key ? "all" : key,
+                      }));
+                    }
+                  }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                  <XAxis dataKey="bucket" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="left" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="right" orientation="right" domain={[0, 100]} stroke="#f59e0b" fontSize={12} />
+                  <Tooltip
+                    contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }}
+                    formatter={(value, name, props) => {
+                      if (name === "Games") {
+                        const { wins, draws, losses } = props.payload;
+                        return [`${value} (${wins}W / ${draws}D / ${losses}L)`, name];
+                      }
+                      return [`${value}%`, name];
+                    }}
+                  />
+                  <Legend />
+                  <Bar
+                    yAxisId="left"
+                    dataKey="games"
+                    name="Games"
+                    fill="#6366f1"
+                    radius={[4, 4, 0, 0]}
+                    className="cursor-pointer"
+                  />
+                  <Line
+                    yAxisId="right"
+                    type="monotone"
+                    dataKey="win_pct"
+                    name="My Win %"
+                    stroke="#f59e0b"
+                    strokeWidth={2.5}
+                    dot={{ r: 3.5, fill: "#f59e0b" }}
+                  />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </ChartCard>
+          </div>
+
+          {/* Row 3B: Accuracy Differential Distribution & Performance by Time of Day */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <ChartCard
+              title="Win Rate by Accuracy Differential (Me - Opponent)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.acc_diff_dist || "all"}
+                  onChange={(v) => setChartColor("acc_diff_dist", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              <ResponsiveContainer width="100%" height={260}>
+                <ComposedChart data={getChartSlice("acc_diff_dist").acc_diff_dist || []}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                  <XAxis dataKey="bucket" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="left" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="right" orientation="right" domain={[0, 100]} stroke="#10b981" fontSize={12} />
+                  <Tooltip contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }} />
+                  <Legend />
+                  <Bar yAxisId="left" dataKey="games" name="Games" fill="#334155" radius={[4, 4, 0, 0]} />
+                  <Line yAxisId="right" type="monotone" dataKey="win_pct" name="Win %" stroke="#10b981" strokeWidth={2.5} />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </ChartCard>
+
+            <ChartCard
+              title="Performance by Time of Day (UTC Hour)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.by_hour || "all"}
+                  onChange={(v) => setChartColor("by_hour", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              <ResponsiveContainer width="100%" height={260}>
+                <ComposedChart data={getChartSlice("by_hour").by_hour || []}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                  <XAxis dataKey="hour" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="left" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="right" orientation="right" domain={[0, 100]} stroke="#10b981" fontSize={12} />
+                  <Tooltip contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }} />
+                  <Legend />
+                  <Bar yAxisId="left" dataKey="games" name="Games Played" fill="#334155" radius={[4, 4, 0, 0]} />
+                  <Line yAxisId="right" type="monotone" dataKey="win_pct" name="Win %" stroke="#f59e0b" strokeWidth={2} />
+                  <Line yAxisId="right" type="monotone" dataKey="accuracy" name="Accuracy %" stroke="#10b981" strokeWidth={2} />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </ChartCard>
+          </div>
+
+          {/* Row 3C: Game Length / Move Count Bucket Charts */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <ChartCard
+              title="Win % & Loss % by Game Length (Move Buckets · Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.move_count_rate || "all"}
+                  onChange={(v) => setChartColor("move_count_rate", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              <ResponsiveContainer width="100%" height={260}>
+                <ComposedChart
+                  data={getChartSlice("move_count_rate").move_count_dist || []}
+                  onClick={(e) => {
+                    const key = e?.activePayload?.[0]?.payload?.filter_key;
+                    if (key) {
+                      setFilters((prev) => ({
+                        ...prev,
+                        move_bucket: prev.move_bucket === key ? "all" : key,
+                      }));
+                    }
+                  }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                  <XAxis dataKey="bucket" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="left" stroke="#94a3b8" fontSize={12} />
+                  <YAxis yAxisId="right" orientation="right" domain={[0, 100]} stroke="#10b981" fontSize={12} />
+                  <Tooltip
+                    contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }}
+                    labelFormatter={(label) => `${label} moves`}
+                    formatter={(value, name, props) => {
+                      if (name === "Games") {
+                        const { wins, draws, losses, avg_accuracy } = props.payload;
+                        return [
+                          `${value} (${wins}W / ${draws}D / ${losses}L · Acc ${avg_accuracy ?? "—"}%)`,
+                          name,
+                        ];
+                      }
+                      return [`${value}%`, name];
+                    }}
+                  />
+                  <Legend />
+                  <Bar
+                    yAxisId="left"
+                    dataKey="games"
+                    name="Games"
+                    fill="#334155"
+                    radius={[4, 4, 0, 0]}
+                    className="cursor-pointer"
+                  />
+                  <Line
+                    yAxisId="right"
+                    type="monotone"
+                    dataKey="win_pct"
+                    name="Win %"
+                    stroke="#10b981"
+                    strokeWidth={2.5}
+                    dot={{ r: 3.5, fill: "#10b981" }}
+                  />
+                  <Line
+                    yAxisId="right"
+                    type="monotone"
+                    dataKey="loss_pct"
+                    name="Loss %"
+                    stroke="#f43f5e"
+                    strokeWidth={2.5}
+                    dot={{ r: 3.5, fill: "#f43f5e" }}
+                  />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </ChartCard>
+
+            <ChartCard
+              title="Win / Draw / Loss Breakdown by Move Count Bucket (Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.move_count_wdl || "all"}
+                  onChange={(v) => setChartColor("move_count_wdl", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              <ResponsiveContainer width="100%" height={260}>
+                <BarChart
+                  data={getChartSlice("move_count_wdl").move_count_dist || []}
+                  onClick={(e) => {
+                    const key = e?.activePayload?.[0]?.payload?.filter_key;
+                    if (key) {
+                      setFilters((prev) => ({
+                        ...prev,
+                        move_bucket: prev.move_bucket === key ? "all" : key,
+                      }));
+                    }
+                  }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                  <XAxis dataKey="bucket" stroke="#94a3b8" fontSize={12} />
+                  <YAxis stroke="#94a3b8" fontSize={12} />
+                  <Tooltip
+                    contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }}
+                    labelFormatter={(label) => `${label} moves`}
+                  />
+                  <Legend />
+                  <Bar dataKey="wins" stackId="wdl" name="Wins" fill="#10b981" className="cursor-pointer" />
+                  <Bar dataKey="draws" stackId="wdl" name="Draws" fill="#94a3b8" className="cursor-pointer" />
+                  <Bar dataKey="losses" stackId="wdl" name="Losses" fill="#f43f5e" radius={[4, 4, 0, 0]} className="cursor-pointer" />
+                </BarChart>
+              </ResponsiveContainer>
+            </ChartCard>
+          </div>
+
+          {/* Row 3D: Game Ending Phase & Endgame Entry State */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {(() => {
+              const localEndPhase = getChartSlice("end_phase_dist").end_phase_dist || [];
+              return (
+            <ChartCard
+              title="Phase Where Game Ended (Opening / Middlegame / Endgame · Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.end_phase_dist || "all"}
+                  onChange={(v) => setChartColor("end_phase_dist", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              {localEndPhase.length === 0 ? (
+                <p className="text-sm text-slate-500 py-8 text-center">
+                  No analyzed phase termination data for this filter.
+                </p>
+              ) : (
+                <div className="space-y-4">
+                  <ResponsiveContainer width="100%" height={200}>
+                    <BarChart
+                      data={localEndPhase.map((r) => ({
+                        ...r,
+                        label: END_PHASE_META[r.phase]?.label || r.phase,
+                      }))}
+                      onClick={(e) => {
+                        const key = e?.activePayload?.[0]?.payload?.phase;
+                        if (key) {
+                          setFilters((prev) => ({
+                            ...prev,
+                            end_phase: prev.end_phase === key ? "all" : key,
+                          }));
+                        }
+                      }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                      <XAxis dataKey="label" stroke="#94a3b8" fontSize={12} />
+                      <YAxis stroke="#94a3b8" fontSize={12} />
+                      <Tooltip
+                        contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }}
+                        formatter={(value, name, props) => {
+                          const p = props.payload;
+                          if (name === "Wins") return [`${value} (${p.win_pct}%)`, name];
+                          if (name === "Draws") return [`${value} (${p.draw_pct}%)`, name];
+                          if (name === "Losses") return [`${value} (${p.loss_pct}%)`, name];
+                          return [value, name];
+                        }}
+                      />
+                      <Legend />
+                      <Bar dataKey="wins" stackId="wdl" name="Wins" fill="#10b981" className="cursor-pointer" />
+                      <Bar dataKey="draws" stackId="wdl" name="Draws" fill="#94a3b8" className="cursor-pointer" />
+                      <Bar dataKey="losses" stackId="wdl" name="Losses" fill="#f43f5e" radius={[4, 4, 0, 0]} className="cursor-pointer" />
+                    </BarChart>
+                  </ResponsiveContainer>
+
+                  <div className="grid grid-cols-3 gap-2.5 text-xs">
+                    {localEndPhase.map((row) => {
+                      const meta = END_PHASE_META[row.phase] || { label: row.phase, badge: "" };
+                      const isSel = filters.end_phase === row.phase;
+                      return (
+                        <button
+                          key={row.phase}
+                          type="button"
+                          onClick={() =>
+                            setFilters((prev) => ({
+                              ...prev,
+                              end_phase: prev.end_phase === row.phase ? "all" : row.phase,
+                            }))
+                          }
+                          className={`text-left p-2.5 rounded-lg border transition cursor-pointer ${
+                            isSel
+                              ? "bg-emerald-950/50 border-emerald-500/60"
+                              : "bg-slate-950/60 border-slate-800 hover:border-slate-700"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 mb-1">
+                            <span className="font-semibold text-slate-200">{meta.label}</span>
+                            <span className="font-mono text-slate-400">{row.games}</span>
+                          </div>
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-emerald-400 font-semibold">{row.win_pct}% W</span>
+                            <span className="text-slate-400">{row.draw_pct}% D</span>
+                            <span className="text-rose-400">{row.loss_pct}% L</span>
+                          </div>
+                          {row.avg_accuracy != null && (
+                            <div className="text-[10px] text-slate-400 mt-1 font-mono">
+                              Avg Acc: {row.avg_accuracy}%
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </ChartCard>
+              );
+            })()}
+
+            {(() => {
+              const localEgEntry = getChartSlice("endgame_entry_dist").endgame_entry_dist || [];
+              return (
+            <ChartCard
+              title="Endgame Conversion: Evaluation Entering Endgame (Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.endgame_entry_dist || "all"}
+                  onChange={(v) => setChartColor("endgame_entry_dist", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              {localEgEntry.length === 0 ? (
+                <p className="text-sm text-slate-500 py-8 text-center">
+                  No endgame transition data for this filter.
+                </p>
+              ) : (
+                <div className="space-y-4">
+                  <ResponsiveContainer width="100%" height={200}>
+                    <BarChart
+                      data={localEgEntry.map((r) => ({
+                        ...r,
+                        label: ENDGAME_ENTRY_META[r.state]?.label || r.state,
+                      }))}
+                      onClick={(e) => {
+                        const key = e?.activePayload?.[0]?.payload?.state;
+                        if (key) {
+                          setFilters((prev) => ({
+                            ...prev,
+                            endgame_entry: prev.endgame_entry === key ? "all" : key,
+                          }));
+                        }
+                      }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                      <XAxis dataKey="label" stroke="#94a3b8" fontSize={12} />
+                      <YAxis stroke="#94a3b8" fontSize={12} />
+                      <Tooltip
+                        contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }}
+                        formatter={(value, name, props) => {
+                          const p = props.payload;
+                          if (name === "Wins") return [`${value} (${p.win_pct}%)`, name];
+                          if (name === "Draws") return [`${value} (${p.draw_pct}%)`, name];
+                          if (name === "Losses") return [`${value} (${p.loss_pct}%)`, name];
+                          return [value, name];
+                        }}
+                      />
+                      <Legend />
+                      <Bar dataKey="wins" stackId="wdl" name="Wins" fill="#10b981" className="cursor-pointer" />
+                      <Bar dataKey="draws" stackId="wdl" name="Draws" fill="#94a3b8" className="cursor-pointer" />
+                      <Bar dataKey="losses" stackId="wdl" name="Losses" fill="#f43f5e" radius={[4, 4, 0, 0]} className="cursor-pointer" />
+                    </BarChart>
+                  </ResponsiveContainer>
+
+                  <div className="grid grid-cols-3 gap-2.5 text-xs">
+                    {localEgEntry.map((row) => {
+                      const meta = ENDGAME_ENTRY_META[row.state] || { label: row.state, badge: "" };
+                      const isSel = filters.endgame_entry === row.state;
+                      return (
+                        <button
+                          key={row.state}
+                          type="button"
+                          onClick={() =>
+                            setFilters((prev) => ({
+                              ...prev,
+                              endgame_entry: prev.endgame_entry === row.state ? "all" : row.state,
+                            }))
+                          }
+                          className={`text-left p-2.5 rounded-lg border transition cursor-pointer ${
+                            isSel
+                              ? "bg-emerald-950/50 border-emerald-500/60"
+                              : "bg-slate-950/60 border-slate-800 hover:border-slate-700"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 mb-1">
+                            <span className="font-semibold text-slate-200 truncate">{meta.label}</span>
+                            <span className="font-mono text-slate-400 shrink-0">{row.games}</span>
+                          </div>
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-emerald-400 font-semibold">{row.win_pct}% W</span>
+                            <span className="text-slate-400">{row.draw_pct}% D</span>
+                            <span className="text-rose-400">{row.loss_pct}% L</span>
+                          </div>
+                          {row.avg_accuracy != null && (
+                            <div className="text-[10px] text-slate-400 mt-1 font-mono">
+                              Avg Acc: {row.avg_accuracy}%
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </ChartCard>
+              );
+            })()}
+          </div>
+
+          {/* Row 3E: Win/Loss Rate by Opponent Rating Bucket (in 100s) */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {(() => {
+              const localOppRatingRate = getChartSlice("opp_rating_rate").opp_rating_dist || [];
+              return (
+            <ChartCard
+              title="Win % & Loss % by Opponent Rating (100-pt Buckets · Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.opp_rating_rate || "all"}
+                  onChange={(v) => setChartColor("opp_rating_rate", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              {localOppRatingRate.length === 0 ? (
+                <p className="text-sm text-slate-500 py-8 text-center">
+                  No opponent rating data for this filter.
+                </p>
+              ) : (
+                <ResponsiveContainer width="100%" height={260}>
+                  <ComposedChart
+                    data={localOppRatingRate}
+                    onClick={(e) => {
+                      const key = e?.activePayload?.[0]?.payload?.filter_key;
+                      if (key) {
+                        setFilters((prev) => ({
+                          ...prev,
+                          opp_rating_bucket: prev.opp_rating_bucket === key ? "all" : key,
+                        }));
+                      }
+                    }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                    <XAxis dataKey="bucket" stroke="#94a3b8" fontSize={11} />
+                    <YAxis yAxisId="left" stroke="#94a3b8" fontSize={12} />
+                    <YAxis yAxisId="right" orientation="right" domain={[0, 100]} stroke="#10b981" fontSize={12} />
+                    <Tooltip
+                      contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }}
+                      labelFormatter={(label) => `Opponent Rating: ${label}`}
+                      formatter={(value, name, props) => {
+                        if (name === "Games") {
+                          const { wins, draws, losses, avg_accuracy } = props.payload;
+                          return [
+                            `${value} (${wins}W / ${draws}D / ${losses}L · Acc ${avg_accuracy ?? "—"}%)`,
+                            name,
+                          ];
+                        }
+                        return [`${value}%`, name];
+                      }}
+                    />
+                    <Legend />
+                    <Bar
+                      yAxisId="left"
+                      dataKey="games"
+                      name="Games"
+                      fill="#334155"
+                      radius={[4, 4, 0, 0]}
+                      className="cursor-pointer"
+                    />
+                    <Line
+                      yAxisId="right"
+                      type="monotone"
+                      dataKey="win_pct"
+                      name="Win %"
+                      stroke="#10b981"
+                      strokeWidth={2.5}
+                      dot={{ r: 3.5, fill: "#10b981" }}
+                    />
+                    <Line
+                      yAxisId="right"
+                      type="monotone"
+                      dataKey="loss_pct"
+                      name="Loss %"
+                      stroke="#f43f5e"
+                      strokeWidth={2.5}
+                      dot={{ r: 3.5, fill: "#f43f5e" }}
+                    />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              )}
+            </ChartCard>
+              );
+            })()}
+
+            {(() => {
+              const localOppRatingWdl = getChartSlice("opp_rating_wdl").opp_rating_dist || [];
+              return (
+            <ChartCard
+              title="Win / Draw / Loss Breakdown by Opponent Rating (100-pt Buckets · Click to filter)"
+              headerRight={
+                <ChartColorToggle
+                  value={chartColors.opp_rating_wdl || "all"}
+                  onChange={(v) => setChartColor("opp_rating_wdl", v)}
+                  globalColor={filters.color}
+                />
+              }
+            >
+              {localOppRatingWdl.length === 0 ? (
+                <p className="text-sm text-slate-500 py-8 text-center">
+                  No opponent rating data for this filter.
+                </p>
+              ) : (
+                <ResponsiveContainer width="100%" height={260}>
+                  <BarChart
+                    data={localOppRatingWdl}
+                    onClick={(e) => {
+                      const key = e?.activePayload?.[0]?.payload?.filter_key;
+                      if (key) {
+                        setFilters((prev) => ({
+                          ...prev,
+                          opp_rating_bucket: prev.opp_rating_bucket === key ? "all" : key,
+                        }));
+                      }
+                    }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                    <XAxis dataKey="bucket" stroke="#94a3b8" fontSize={11} />
+                    <YAxis stroke="#94a3b8" fontSize={12} />
+                    <Tooltip
+                      contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155" }}
+                      labelFormatter={(label) => `Opponent Rating: ${label}`}
+                      formatter={(value, name, props) => {
+                        const p = props.payload;
+                        if (name === "Wins") return [`${value} (${p.win_pct}%)`, name];
+                        if (name === "Draws") return [`${value} (${p.draw_pct}%)`, name];
+                        if (name === "Losses") return [`${value} (${p.loss_pct}%)`, name];
+                        return [value, name];
+                      }}
+                    />
+                    <Legend />
+                    <Bar dataKey="wins" stackId="wdl" name="Wins" fill="#10b981" className="cursor-pointer" />
+                    <Bar dataKey="draws" stackId="wdl" name="Draws" fill="#94a3b8" className="cursor-pointer" />
+                    <Bar dataKey="losses" stackId="wdl" name="Losses" fill="#f43f5e" radius={[4, 4, 0, 0]} className="cursor-pointer" />
+                  </BarChart>
+                </ResponsiveContainer>
+              )}
+            </ChartCard>
+              );
+            })()}
+          </div>
+        </section>
+                  </div>
+                </div>
+              );
+            })()}
+          </section>
+        )}
+
+        {/* KPI Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <KpiCard
+            icon={<Activity className="w-5 h-5 text-sky-400" />}
+            label="Total Games"
+            value={summary?.total_games ?? 0}
+            sub={`${summary?.analyzed_games ?? 0} analyzed · Avg ${summary?.avg_moves ?? "—"} moves`}
+          />
+          <KpiCard
+            icon={<Target className="w-5 h-5 text-emerald-400" />}
+            label={`My Avg Accuracy (${filters.accuracy_scale === "lichess" ? "Lichess" : "CAPS2"})`}
+            value={`${summary?.avg_accuracy ?? 0}%`}
+            sub={`Opp: ${summary?.avg_opp_accuracy ?? "—"}% · ${
+              filters.accuracy_scale === "lichess" ? "Lichess Win% scale" : "Chess.com CAPS2 scale"
+            }`}
+          />
+          <KpiCard
+            icon={<Scale className="w-5 h-5 text-indigo-400" />}
+            label="Accuracy Differential"
+            value={
+              avgDiff != null
+                ? `${avgDiff > 0 ? "+" : ""}${avgDiff}%`
+                : "—"
+            }
+            sub="Your accuracy minus opponent's"
+          />
+          <KpiCard
+            icon={<Trophy className="w-5 h-5 text-amber-400" />}
+            label="Win / Draw / Loss"
+            value={`${summary?.win_rate ?? 0}% W`}
+            sub={`${summary?.draw_rate ?? 0}% D · ${summary?.loss_rate ?? 0}% L`}
+          />
+        </div>
+
+        {/* Opening Accuracy, Book Moves Before Deviation & Left Book First */}
+        {(() => {
+          const localOpAnalytics = getChartSlice("opening_analytics").opening_analytics || opening_analytics;
+          return (
+        <ChartCard
+          title="Opening Accuracy & Book Deviation Analytics"
+          headerRight={
+            <ChartColorToggle
+              value={chartColors.opening_analytics || "all"}
+              onChange={(v) => setChartColor("opening_analytics", v)}
+              globalColor={filters.color}
+            />
+          }
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-800/80">
+            <div className="text-xs text-slate-400">
+              Select an <span className="text-slate-200 font-medium">Opening Family</span> first, then narrow down to a specific <span className="text-slate-200 font-medium">Variation</span>.
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                value={filters.opening_family}
+                onChange={(e) =>
+                  setFilters({
+                    ...filters,
+                    opening_family: e.target.value,
+                    opening_name: "all",
+                    eco_code: "",
+                  })
+                }
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none"
+                aria-label="Opening Analysis Family"
+              >
+                <option value="all">All Opening Families</option>
+                {openingHierarchy.map((fam) => (
+                  <option key={fam.family} value={fam.family}>
+                    {fam.family} ({fam.games})
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filters.opening_name}
+                disabled={!selectedFamilyObj}
+                onChange={(e) =>
+                  setFilters({
+                    ...filters,
+                    opening_name: e.target.value,
+                    eco_code: "",
+                  })
+                }
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-200 max-w-[280px] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
+                aria-label="Opening Analysis Variation"
+              >
+                <option value="all">
+                  {selectedFamilyObj
+                    ? `All ${selectedFamilyObj.family} Variations (${selectedFamilyObj.variations.length})`
+                    : "Select a family first..."}
+                </option>
+                {selectedFamilyObj &&
+                  selectedFamilyObj.variations.map((v) => (
+                    <option key={v.opening_name} value={v.opening_name}>
+                      {v.eco_code ? `[${v.eco_code}] ` : ""}
+                      {v.opening_name} ({v.games})
+                    </option>
+                  ))}
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+            <div className="bg-slate-800/60 border border-slate-800 rounded-xl p-3.5">
+              <div className="text-xs text-slate-400 uppercase tracking-wider">Opening Move Accuracy</div>
+              <div className="text-2xl font-bold text-sky-400 mt-1">
+                {localOpAnalytics?.avg_opening_accuracy != null
+                  ? `${localOpAnalytics.avg_opening_accuracy}%`
+                  : "—"}
+              </div>
+              <div className="text-xs text-slate-500 mt-0.5">Avg accuracy on opening-phase moves</div>
+            </div>
+
+            <div className="bg-slate-800/60 border border-slate-800 rounded-xl p-3.5">
+              <div className="text-xs text-slate-400 uppercase tracking-wider">Book Moves Before Deviation</div>
+              <div className="text-2xl font-bold text-emerald-400 mt-1">
+                {localOpAnalytics?.avg_book_moves_before_dev != null
+                  ? `${localOpAnalytics.avg_book_moves_before_dev}`
+                  : "—"}
+              </div>
+              <div className="text-xs text-slate-500 mt-0.5">Avg book moves played by you before first deviation</div>
+            </div>
+
+            <div className="bg-slate-800/60 border border-slate-800 rounded-xl p-3.5">
+              <div className="text-xs text-slate-400 uppercase tracking-wider">Who Left Book First</div>
+              <div className="flex flex-wrap gap-2 mt-2 text-xs font-mono">
+                {(localOpAnalytics?.by_left_book || [])
+                  .filter((r) => r.who_left_first !== "unknown")
+                  .map((r) => (
+                    <span
+                      key={r.who_left_first}
+                      className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-200"
+                    >
+                      {r.who_left_first === "me"
+                        ? "Me"
+                        : r.who_left_first === "opponent"
+                        ? "Opponent"
+                        : "Neither"}
+                      : {r.games} ({r.win_pct}% W)
+                    </span>
+                  ))}
+              </div>
+            </div>
+          </div>
+        </ChartCard>
+          );
+        })()}
+
+        {/* Row 4: Top Openings Repertoire Breakdown by Family (with Variant Drill-Down) */}
+        <ChartCard title="Top Opening Families (Click family to filter · Click Variants to drill into sub-variations)">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="text-xs uppercase text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th className="py-3 px-2">Color</th>
+                  <th className="py-3 px-2">Opening Family</th>
+                  <th className="py-3 px-2 text-right">Games</th>
+                  <th className="py-3 px-2">W / D / L</th>
+                  <th className="py-3 px-2 text-right">Win %</th>
+                  <th className="py-3 px-2 text-right">My Acc</th>
+                  <th className="py-3 px-2 text-right">Opp Acc</th>
+                  <th className="py-3 px-2 text-right">Diff</th>
+                  <th className="py-3 px-2 text-right">Variants</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {openings?.map((op, idx) => {
+                  const total = op.games || 1;
+                  const wPct = (op.wins / total) * 100;
+                  const dPct = (op.draws / total) * 100;
+                  const lPct = (op.losses / total) * 100;
+                  const famName = op.opening_family;
+                  const isFamilySelected =
+                    filters.opening_family === famName && filters.opening_name === "all";
+                  const rowKey = `${famName}__${op.player_color}__${idx}`;
+                  const isExpanded = expandedOpeningKey === rowKey;
+                  const variants = op.variants || [];
+
+                  return (
+                    <React.Fragment key={rowKey}>
+                      <tr
+                        onClick={() =>
+                          setFilters({
+                            ...filters,
+                            opening_family: isFamilySelected ? "all" : famName,
+                            opening_name: "all",
+                            eco_code: "",
+                          })
+                        }
+                        className={`cursor-pointer transition ${
+                          isFamilySelected ? "bg-emerald-950/50" : "hover:bg-slate-800/50"
+                        }`}
+                      >
+                        <td className="py-2.5 px-2">
+                          <span
+                            className={`inline-block w-3.5 h-3.5 rounded-sm border ${
+                              op.player_color === "white"
+                                ? "bg-slate-100 border-slate-400"
+                                : "bg-slate-900 border-slate-500"
+                            }`}
+                            title={op.player_color}
+                          />
+                        </td>
+                        <td className="py-2.5 px-2 font-semibold text-slate-200">
+                          {famName}
+                        </td>
+                        <td className="py-2.5 px-2 text-right text-slate-300">
+                          {op.games}
+                        </td>
+                        <td className="py-2.5 px-2 w-36">
+                          <div className="flex h-2.5 rounded-full overflow-hidden bg-slate-800">
+                            <div style={{ width: `${wPct}%` }} className="bg-emerald-500" />
+                            <div style={{ width: `${dPct}%` }} className="bg-slate-400" />
+                            <div style={{ width: `${lPct}%` }} className="bg-rose-500" />
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-medium text-emerald-400">
+                          {op.win_pct}%
+                        </td>
+                        <td className="py-2.5 px-2 text-right whitespace-nowrap">
+                          <div className="font-medium text-sky-400">
+                            {op.accuracy != null ? `${op.accuracy}%` : "—"}
+                          </div>
+                          {op.chesscom_accuracy != null && op.lichess_accuracy != null && (
+                            <div className="text-[10px] font-mono text-slate-400">
+                              {filters.accuracy_scale === "lichess"
+                                ? `CAPS ${op.chesscom_accuracy}%`
+                                : `Lich ${op.lichess_accuracy}%`}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 text-right whitespace-nowrap">
+                          <div className="font-medium text-slate-300">
+                            {op.opp_accuracy != null ? `${op.opp_accuracy}%` : "—"}
+                          </div>
+                          {op.opp_chesscom_accuracy != null && op.opp_lichess_accuracy != null && (
+                            <div className="text-[10px] font-mono text-slate-500">
+                              {filters.accuracy_scale === "lichess"
+                                ? `CAPS ${op.opp_chesscom_accuracy}%`
+                                : `Lich ${op.opp_lichess_accuracy}%`}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono text-xs whitespace-nowrap">
+                          <div
+                            className={
+                              op.acc_diff == null
+                                ? "text-slate-500"
+                                : op.acc_diff >= 0
+                                ? "text-emerald-400"
+                                : "text-rose-400"
+                            }
+                          >
+                            {op.acc_diff != null
+                              ? `${op.acc_diff > 0 ? "+" : ""}${op.acc_diff}%`
+                              : "—"}
+                          </div>
+                          {op.chesscom_acc_diff != null && op.lichess_acc_diff != null && (
+                            <div className="text-[10px] text-slate-500">
+                              {filters.accuracy_scale === "lichess"
+                                ? `CAPS ${op.chesscom_acc_diff > 0 ? "+" : ""}${op.chesscom_acc_diff}%`
+                                : `Lich ${op.lichess_acc_diff > 0 ? "+" : ""}${op.lichess_acc_diff}%`}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 text-right">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedOpeningKey(isExpanded ? null : rowKey);
+                            }}
+                            className={`inline-flex items-center gap-1 text-xs px-2 py-1 rounded border transition cursor-pointer ${
+                              isExpanded
+                                ? "bg-emerald-600/25 border-emerald-500/50 text-emerald-300"
+                                : "bg-slate-800 border-slate-700 text-slate-300 hover:text-white"
+                            }`}
+                          >
+                            {variants.length} {isExpanded ? "▲" : "▼"}
+                          </button>
+                        </td>
+                      </tr>
+
+                      {isExpanded && variants.length > 0 && (
+                        <tr className="bg-slate-950/70">
+                          <td colSpan={9} className="px-4 py-3">
+                            <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-2">
+                              {famName} Sub-Variations ({variants.length}) · Click a variant to filter
+                            </div>
+                            <div className="divide-y divide-slate-800/70 border border-slate-800 rounded-lg overflow-hidden">
+                              {variants.map((v, vIdx) => {
+                                const isVarSelected = filters.opening_name === v.opening_name;
+                                return (
+                                  <div
+                                    key={`${v.opening_name}-${vIdx}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setFilters({
+                                        ...filters,
+                                        opening_family: famName,
+                                        opening_name: isVarSelected ? "all" : v.opening_name,
+                                        eco_code: "",
+                                      });
+                                    }}
+                                    className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs cursor-pointer transition ${
+                                      isVarSelected
+                                        ? "bg-emerald-950/60 text-emerald-300"
+                                        : "hover:bg-slate-800/60 text-slate-200"
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      {v.eco_code && (
+                                        <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                                          [{v.eco_code}]
+                                        </span>
+                                      )}
+                                      <span className="font-medium truncate">{v.opening_name}</span>
+                                    </div>
+                                    <div className="flex items-center gap-4 font-mono shrink-0">
+                                      <span className="text-slate-400">
+                                        {v.games}g ({v.wins}W/{v.draws}D/{v.losses}L)
+                                      </span>
+                                      <span className="text-emerald-400 font-semibold">
+                                        {v.win_pct}% W
+                                      </span>
+                                      <span className="text-sky-400" title="My Accuracy (Chess.com CAPS / Lichess)">
+                                        You {v.chesscom_accuracy ?? v.accuracy ?? "—"}%
+                                        {v.lichess_accuracy != null ? ` (L:${v.lichess_accuracy}%)` : ""}
+                                      </span>
+                                      <span className="text-slate-400" title="Opponent Accuracy (Chess.com CAPS / Lichess)">
+                                        Opp {v.opp_chesscom_accuracy ?? v.opp_accuracy ?? "—"}%
+                                        {v.opp_lichess_accuracy != null ? ` (L:${v.opp_lichess_accuracy}%)` : ""}
+                                      </span>
+                                      <span
+                                        className={
+                                          v.acc_diff == null
+                                            ? "text-slate-500"
+                                            : v.acc_diff >= 0
+                                            ? "text-emerald-400"
+                                            : "text-rose-400"
+                                        }
+                                      >
+                                        {v.acc_diff != null
+                                          ? `${v.acc_diff > 0 ? "+" : ""}${v.acc_diff}%`
+                                          : "—"}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </ChartCard>
+
+        {/* Row 5: Common Mistakes & Blunders in the Opening by Family (with Variant Drill-Down) */}
+        <ChartCard title="Common Mistakes & Blunders in the Opening (Click any row to filter exact games · Click Variants to drill down)">
+          {!opening_mistakes || opening_mistakes.length === 0 ? (
+            <p className="text-sm text-slate-500 py-6 text-center">
+              No recurring opening inaccuracies, mistakes, or blunders found for this filter.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="text-xs uppercase text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="py-3 px-2">Color</th>
+                    <th className="py-3 px-2">Opening Family</th>
+                    <th className="py-3 px-2">Your Move</th>
+                    <th className="py-3 px-2">Severity</th>
+                    <th className="py-3 px-2 text-right">Times Played</th>
+                    <th className="py-3 px-2 text-right">Avg Win% Drop</th>
+                    <th className="py-3 px-2 text-right">Game Loss %</th>
+                    <th className="py-3 px-2 text-right">Variants</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {opening_mistakes.map((m, idx) => {
+                    const famName = m.opening_family;
+                    const isMistakeRowSel =
+                      filters.opening_family === famName &&
+                      filters.opening_name === "all" &&
+                      filters.mistake_move_num === m.move_num &&
+                      filters.mistake_move_san === m.move_san &&
+                      filters.mistake_classification === m.classification;
+                    const mKey = `${famName}__${m.move_num}__${m.move_san}__${m.classification}__${idx}`;
+                    const isExpanded = expandedMistakeKey === mKey;
+                    const variants = m.variants || [];
+
+                    return (
+                      <React.Fragment key={mKey}>
+                        <tr
+                          onClick={() => {
+                            if (isMistakeRowSel) {
+                              setFilters({
+                                ...filters,
+                                opening_family: "all",
+                                opening_name: "all",
+                                eco_code: "",
+                                mistake_move_num: null,
+                                mistake_move_san: "",
+                                mistake_classification: "all",
+                              });
+                            } else {
+                              setFilters({
+                                ...filters,
+                                color: m.player_color || filters.color,
+                                opening_family: famName,
+                                opening_name: "all",
+                                eco_code: "",
+                                mistake_move_num: m.move_num,
+                                mistake_move_san: m.move_san,
+                                mistake_classification: m.classification,
+                              });
+                            }
+                          }}
+                          className={`cursor-pointer transition ${
+                            isMistakeRowSel ? "bg-rose-950/50" : "hover:bg-slate-800/50"
+                          }`}
+                        >
+                          <td className="py-2.5 px-2">
+                            <span
+                              className={`inline-block w-3.5 h-3.5 rounded-sm border ${
+                                m.player_color === "white"
+                                  ? "bg-slate-100 border-slate-400"
+                                  : "bg-slate-900 border-slate-500"
+                              }`}
+                            />
+                          </td>
+                          <td className="py-2.5 px-2 font-semibold text-slate-200">
+                            {famName}
+                          </td>
+                          <td className="py-2.5 px-2 font-mono font-bold text-slate-100">
+                            {m.move_num}.{m.player_color === "black" ? ".." : ""} {m.move_san}
+                          </td>
+                          <td className="py-2.5 px-2">
+                            <span
+                              className={`px-2 py-0.5 text-xs rounded border capitalize font-medium ${
+                                MISTAKE_BADGES[m.classification] || ""
+                              }`}
+                            >
+                              {m.classification}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-semibold text-slate-200">
+                            {m.occurrences}×
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono text-rose-400">
+                            -{m.avg_win_drop}%
+                          </td>
+                          <td className="py-2.5 px-2 text-right text-slate-300">
+                            {m.loss_pct}%
+                          </td>
+                          <td className="py-2.5 px-2 text-right">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedMistakeKey(isExpanded ? null : mKey);
+                              }}
+                              className={`inline-flex items-center gap-1 text-xs px-2 py-1 rounded border transition cursor-pointer ${
+                                isExpanded
+                                  ? "bg-emerald-600/25 border-emerald-500/50 text-emerald-300"
+                                  : "bg-slate-800 border-slate-700 text-slate-300 hover:text-white"
+                              }`}
+                            >
+                              {variants.length} {isExpanded ? "▲" : "▼"}
+                            </button>
+                          </td>
+                        </tr>
+
+                        {isExpanded && variants.length > 0 && (
+                          <tr className="bg-slate-950/70">
+                            <td colSpan={8} className="px-4 py-3">
+                              <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-2">
+                                Sub-Variations for {famName} ({m.move_num}. {m.move_san})
+                              </div>
+                              <div className="divide-y divide-slate-800/70 border border-slate-800 rounded-lg overflow-hidden">
+                                {variants.map((v, vIdx) => {
+                                  const isVarSel =
+                                    filters.opening_name === v.opening_name &&
+                                    filters.mistake_move_num === m.move_num &&
+                                    filters.mistake_move_san === m.move_san &&
+                                    filters.mistake_classification === m.classification;
+                                  return (
+                                    <div
+                                      key={`${v.opening_name}-${vIdx}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (isVarSel) {
+                                          setFilters({
+                                            ...filters,
+                                            opening_family: "all",
+                                            opening_name: "all",
+                                            eco_code: "",
+                                            mistake_move_num: null,
+                                            mistake_move_san: "",
+                                            mistake_classification: "all",
+                                          });
+                                        } else {
+                                          setFilters({
+                                            ...filters,
+                                            color: m.player_color || filters.color,
+                                            opening_family: famName,
+                                            opening_name: v.opening_name,
+                                            eco_code: "",
+                                            mistake_move_num: m.move_num,
+                                            mistake_move_san: m.move_san,
+                                            mistake_classification: m.classification,
+                                          });
+                                        }
+                                      }}
+                                      className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs cursor-pointer transition ${
+                                        isVarSel
+                                          ? "bg-emerald-950/60 text-emerald-300"
+                                          : "hover:bg-slate-800/60 text-slate-200"
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        {v.eco_code && (
+                                          <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                                            [{v.eco_code}]
+                                          </span>
+                                        )}
+                                        <span className="font-medium truncate">{v.opening_name}</span>
+                                      </div>
+                                      <div className="flex items-center gap-4 font-mono shrink-0">
+                                        <span className="text-slate-200 font-semibold">
+                                          {v.occurrences}×
+                                        </span>
+                                        <span className="text-rose-400">
+                                          -{v.avg_win_drop}% drop
+                                        </span>
+                                        <span className="text-slate-400">
+                                          {v.loss_pct}% loss
+                                        </span>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </ChartCard>
+
+        {/* Row 6: Game Explorer & Drilldown Table */}
+        <ChartCard title={`Games Explorer (${gamesList.total} matching games)`}>
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <div className="flex items-center gap-2">
+              {["all", "win", "loss", "draw"].map((res) => (
+                <button
+                  key={res}
+                  onClick={() => setGameResultFilter(res)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg capitalize cursor-pointer transition ${
+                    gameResultFilter === res
+                      ? "bg-slate-700 text-white"
+                      : "bg-slate-800/60 text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {res === "all" ? "All Results" : res}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={filters.opening_family}
+                onChange={(e) =>
+                  setFilters({
+                    ...filters,
+                    opening_family: e.target.value,
+                    opening_name: "all",
+                    eco_code: "",
+                  })
+                }
+                className="bg-slate-800 border border-slate-700 text-xs rounded-lg px-2.5 py-2 text-slate-200 max-w-[220px] focus:outline-none"
+              >
+                <option value="all">All Opening Families</option>
+                {openingHierarchy.map((fam) => (
+                  <option key={fam.family} value={fam.family}>
+                    {fam.family} ({fam.games})
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filters.opening_name}
+                disabled={!selectedFamilyObj}
+                onChange={(e) =>
+                  setFilters({
+                    ...filters,
+                    opening_name: e.target.value,
+                    eco_code: "",
+                  })
+                }
+                className="bg-slate-800 border border-slate-700 text-xs rounded-lg px-2.5 py-2 text-slate-200 max-w-[270px] focus:outline-none disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <option value="all">
+                  {selectedFamilyObj
+                    ? `All ${selectedFamilyObj.family} Variations`
+                    : "Select a family first..."}
+                </option>
+                {selectedFamilyObj &&
+                  selectedFamilyObj.variations.map((v) => (
+                    <option key={v.opening_name} value={v.opening_name}>
+                      {v.eco_code ? `[${v.eco_code}] ` : ""}
+                      {v.opening_name} ({v.games})
+                    </option>
+                  ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="text-xs uppercase text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th className="py-3 px-2">Date</th>
+                  <th className="py-3 px-2">Time</th>
+                  <th className="py-3 px-2">Color</th>
+                  <th className="py-3 px-2">Outcome & Cause</th>
+                  <th className="py-3 px-2">Opening</th>
+                  <th className="py-3 px-2 text-right">Moves</th>
+                  <th className="py-3 px-2 text-right">Book Moves</th>
+                  <th className="py-3 px-2">Left Book</th>
+                  <th className="py-3 px-2 text-right">My Acc</th>
+                  <th className="py-3 px-2 text-right">Opp Acc</th>
+                  <th className="py-3 px-2 text-right">Diff</th>
+                  <th className="py-3 px-2 text-right">View</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {gamesList.games?.map((g) => {
+                  const lossMeta = g.loss_cause ? LOSS_CAUSE_META[g.loss_cause] : null;
+                  const winMeta = g.win_cause ? WIN_CAUSE_META[g.win_cause] : null;
+                  const winTermMeta = g.win_termination ? WIN_TERM_META[g.win_termination] : null;
+                  const flowMeta = g.game_flow ? GAME_FLOW_META[g.game_flow] : null;
+                  const endPhaseMeta = g.end_phase ? END_PHASE_META[g.end_phase] : null;
+                  const egEntryMeta =
+                    g.endgame_entry_state && g.endgame_entry_state !== "not_reached"
+                      ? ENDGAME_ENTRY_META[g.endgame_entry_state]
+                      : null;
+                  return (
+                    <tr
+                      key={g.game_id}
+                      onClick={() => setSelectedGameId(g.game_id)}
+                      className="hover:bg-slate-800/50 cursor-pointer transition"
+                    >
+                      <td className="py-2.5 px-2 text-xs text-slate-300 whitespace-nowrap">
+                        {new Date(g.played_at).toLocaleDateString()}
+                      </td>
+                      <td className="py-2.5 px-2 text-xs capitalize text-slate-400">
+                        {g.time_class}
+                      </td>
+                      <td className="py-2.5 px-2">
+                        <span
+                          className={`inline-block w-3.5 h-3.5 rounded-sm border ${
+                            g.player_color === "white"
+                              ? "bg-slate-100 border-slate-400"
+                              : "bg-slate-900 border-slate-500"
+                          }`}
+                        />
+                      </td>
+                      <td className="py-2.5 px-2 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`px-2 py-0.5 text-xs rounded font-medium capitalize ${
+                              g.result === "win"
+                                ? "bg-emerald-500/20 text-emerald-400"
+                                : g.result === "loss"
+                                ? "bg-rose-500/20 text-rose-400"
+                                : "bg-slate-700 text-slate-300"
+                            }`}
+                          >
+                            {g.result === "win" && winTermMeta
+                              ? `Win (${winTermMeta.label})`
+                              : g.result}
+                          </span>
+                          {g.result === "win" && winMeta && (
+                            <span
+                              className={`px-1.5 py-0.5 text-[10px] rounded border ${winMeta.badge}`}
+                            >
+                              {winMeta.short}
+                            </span>
+                          )}
+                          {g.result === "loss" && lossMeta && (
+                            <span
+                              className={`px-1.5 py-0.5 text-[10px] rounded border ${lossMeta.badge}`}
+                            >
+                              {lossMeta.short}
+                            </span>
+                          )}
+                          {flowMeta && (
+                            <span
+                              className={`px-1.5 py-0.5 text-[10px] rounded border ${flowMeta.badge}`}
+                            >
+                              {flowMeta.short}
+                            </span>
+                          )}
+                          {endPhaseMeta && (
+                            <span
+                              className={`px-1.5 py-0.5 text-[10px] rounded border ${endPhaseMeta.badge}`}
+                            >
+                              {endPhaseMeta.short}
+                            </span>
+                          )}
+                          {egEntryMeta && (
+                            <span
+                              className={`px-1.5 py-0.5 text-[10px] rounded border ${egEntryMeta.badge}`}
+                            >
+                              {egEntryMeta.short}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 text-slate-200 max-w-xs truncate">
+                        <span className="font-mono text-xs text-slate-400 mr-1.5">
+                          {g.eco_code}
+                        </span>
+                        {g.opening_name}
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono text-xs text-slate-300">
+                        {g.total_moves ?? "—"}
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono text-xs text-emerald-400">
+                        {g.my_book_moves ?? "—"}
+                      </td>
+                      <td className="py-2.5 px-2 text-xs whitespace-nowrap">
+                        {g.left_book_first === "me" ? (
+                          <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                            Me
+                          </span>
+                        ) : g.left_book_first === "opponent" ? (
+                          <span className="px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/40">
+                            Opponent
+                          </span>
+                        ) : g.left_book_first === "neither" ? (
+                          <span className="px-2 py-0.5 rounded bg-slate-700/70 text-slate-300">
+                            Neither
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">—</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 text-right whitespace-nowrap">
+                        <div className="font-medium text-sky-400">
+                          {g.accuracy != null ? `${g.accuracy}%` : "—"}
+                        </div>
+                        {g.chesscom_accuracy != null && g.lichess_accuracy != null && (
+                          <div className="text-[10px] font-mono text-slate-400">
+                            {filters.accuracy_scale === "lichess"
+                              ? `CAPS ${g.chesscom_accuracy}%`
+                              : `Lich ${g.lichess_accuracy}%`}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 text-right whitespace-nowrap">
+                        <div className="font-medium text-slate-300">
+                          {g.opp_accuracy != null ? `${g.opp_accuracy}%` : "—"}
+                        </div>
+                        {g.opp_chesscom_accuracy != null && g.opp_lichess_accuracy != null && (
+                          <div className="text-[10px] font-mono text-slate-500">
+                            {filters.accuracy_scale === "lichess"
+                              ? `CAPS ${g.opp_chesscom_accuracy}%`
+                              : `Lich ${g.opp_lichess_accuracy}%`}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono text-xs whitespace-nowrap">
+                        <div
+                          className={
+                            g.acc_diff == null
+                              ? "text-slate-500"
+                              : g.acc_diff >= 0
+                              ? "text-emerald-400"
+                              : "text-rose-400"
+                          }
+                        >
+                          {g.acc_diff != null
+                            ? `${g.acc_diff > 0 ? "+" : ""}${g.acc_diff}%`
+                            : "—"}
+                        </div>
+                        {g.chesscom_acc_diff != null && g.lichess_acc_diff != null && (
+                          <div className="text-[10px] text-slate-500">
+                            {filters.accuracy_scale === "lichess"
+                              ? `CAPS ${g.chesscom_acc_diff > 0 ? "+" : ""}${g.chesscom_acc_diff}%`
+                              : `Lich ${g.lichess_acc_diff > 0 ? "+" : ""}${g.lichess_acc_diff}%`}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 text-right">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedGameId(g.game_id);
+                          }}
+                          className="inline-flex items-center gap-1 bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white text-xs px-2.5 py-1 rounded transition cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" /> Replay
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Pagination */}
+          <div className="flex items-center justify-between mt-4 pt-3 border-t border-slate-800 text-xs text-slate-400">
+            <span>
+              Showing {gamesList.total === 0 ? 0 : pageOffset + 1}–
+              {Math.min(pageOffset + 25, gamesList.total)} of {gamesList.total}
+            </span>
+            <div className="flex gap-2">
+              <button
+                disabled={pageOffset === 0 || gamesLoading}
+                onClick={() => fetchGames(Math.max(0, pageOffset - 25))}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 rounded disabled:opacity-40 cursor-pointer"
+              >
+                Previous
+              </button>
+              <button
+                disabled={pageOffset + 25 >= gamesList.total || gamesLoading}
+                onClick={() => fetchGames(pageOffset + 25)}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 rounded disabled:opacity-40 cursor-pointer"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        </ChartCard>
+      </div>
+
+      {/* Interactive Game Replay Modal */}
+      {selectedGameId && (
+        <GameModal
+          gameId={selectedGameId}
+          highlightMoveNum={filters.mistake_move_num}
+          highlightMoveSan={filters.mistake_move_san}
+          onClose={() => setSelectedGameId(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+function KpiCard({ icon, label, value, sub }) {
+  return (
+    <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-start justify-between">
+      <div>
+        <p className="text-xs text-slate-400 uppercase tracking-wider">{label}</p>
+        <p className="text-2xl font-bold mt-1 text-slate-100">{value}</p>
+        <p className="text-xs text-slate-500 mt-1">{sub}</p>
+      </div>
+      <div className="p-2 bg-slate-800 rounded-lg">{icon}</div>
+    </div>
+  );
+}
+
+function ChartColorToggle({ value = "all", onChange, globalColor = "all" }) {
+  const locked = globalColor !== "all";
+  return (
+    <div
+      className="inline-flex rounded-lg bg-slate-800/90 p-0.5 border border-slate-700 text-[11px] shrink-0"
+      title={
+        locked
+          ? `Global color filter is set to ${globalColor.toUpperCase()}`
+          : "Filter only this chart by piece color (resets when global filters change)"
+      }
+    >
+      {[
+        { key: "all", label: "All" },
+        { key: "white", label: "White" },
+        { key: "black", label: "Black" },
+      ].map((opt) => {
+        const active = locked ? globalColor === opt.key : value === opt.key;
+        return (
+          <button
+            key={opt.key}
+            type="button"
+            disabled={locked}
+            onClick={(e) => {
+              e.stopPropagation();
+              onChange(opt.key);
+            }}
+            className={`px-2 py-0.5 rounded-md font-medium transition ${
+              locked ? "cursor-not-allowed opacity-65 " : "cursor-pointer "
+            }${
+              active
+                ? "bg-emerald-600 text-white"
+                : "text-slate-300 hover:text-white"
+            }`}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ChartCard({ title, headerRight, children }) {
+  return (
+    <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+        <h2 className="text-base font-semibold text-slate-200">{title}</h2>
+        {headerRight}
+      </div>
+      {children}
+    </div>
+  );
+}

@@ -1,0 +1,62 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: chess_insights_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: chess_user
+      POSTGRES_PASSWORD: chess_password
+      POSTGRES_DB: chess_insights
+    ports:
+      - "5432:5432"
+    volumes:
+      - chess_pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chess_user -d chess_insights"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build: ./backend
+    container_name: chess_insights_api
+    restart: unless-stopped
+    environment:
+      DB_DSN: postgresql://chess_user:chess_password@postgres:5432/chess_insights
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    container_name: chess_insights_ui
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: chess_insights_worker
+    profiles: ["worker"]
+    env_file:
+      - .env
+    environment:
+      DB_DSN: postgresql://chess_user:chess_password@postgres:5432/chess_insights
+      STOCKFISH_PATH: /usr/games/stockfish
+      ONLY_LATEST_ARCHIVE: ${ONLY_LATEST_ARCHIVE:-false}
+      ARCHIVES_LIMIT: ${ARCHIVES_LIMIT:-0}
+      SYNC_ONLY: ${SYNC_ONLY:-false}
+      REANALYZE_ALL: ${REANALYZE_ALL:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  chess_pgdata:
