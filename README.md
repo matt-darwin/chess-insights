@@ -60,6 +60,7 @@ chess-insights/
 
 ## Prerequisites
 
+* **Git** (`git --version`)
 * **Docker** and **Docker Compose v2** (`docker compose version`)
 * **RAM Recommendation:** Allocate at least **4–8 GB** of memory to Docker when running multi-worker Stockfish analysis (see [Troubleshooting](#troubleshooting) if you hit OOM kills).
 * A public **Chess.com** username.
@@ -68,9 +69,9 @@ chess-insights/
 
 ## Quick Start Installation
 
-1. **Extract the archive and enter the project directory:**
+1. **Clone the repository and enter the project directory:**
    ```bash
-   unzip chess-insights-fullstack-v29.zip
+   git clone https://github.com/matt-darwin/chess-insights.git
    cd chess-insights
    ```
 
@@ -212,8 +213,11 @@ The FastAPI backend exposes interactive Swagger docs at [http://localhost:8000/d
 
 ## Upgrading & Maintenance
 
-When extracting a newer archive release over an existing installation:
-1. Extract the new zip over your `chess-insights/` folder (your `.env` and Docker volume `chess_pgdata` remain intact).
+When pulling the latest changes from the repository:
+1. Pull the latest updates (your `.env` and Docker volume `chess_pgdata` remain intact):
+   ```bash
+   git pull origin main
+   ```
 2. Rebuild and restart the application containers:
    ```bash
    docker compose up -d --build backend frontend
