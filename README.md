@@ -90,7 +90,7 @@ This starts `postgres`, `backend` (API on port 8000), `frontend` (dashboard on p
    DB_DSN=mysql://root:chess_password@localhost:3306/chess_insights
    DOCKER_DB_DSN=mysql://root:chess_password@singlestore:3306/chess_insights
    ```
-   **On Apple Silicon** also add `SINGLESTORE_IMAGE_TAG=0.2.62`. Newer `singlestoredb-dev` images don't run under emulation; see [Troubleshooting](#troubleshooting).
+   **On Apple Silicon** also add `SINGLESTORE_IMAGE_TAG=0.2.62`. Newer `singlestoredb-dev` images don't run under emulation; see [Troubleshooting](#troubleshooting). If you use Colima, `./scripts/colima-singlestore.sh --with-singlestore` starts Colima with the settings SingleStore needs (macOS virtualization + Rosetta, enough memory), checks the pin, and starts the container. Use `--check` to only report.
 2. Start the stack:
    ```bash
    docker compose up -d --build
@@ -156,7 +156,7 @@ Click **Data** in the dashboard header (`/#/data`):
 | **Full history** | Fetches every monthly archive and analyzes anything not yet analyzed. Use for the first import. |
 | **Sync only (no Stockfish)** | Fetches the last two months' games without engine analysis. Ratings, openings and Chess.com accuracies appear immediately. |
 | **Reclassify moves** | Re-applies the **brilliant**, **great** and **miss** rules to all analyzed games from stored evaluations, with no engine run (about 2 minutes for 22k games). It also fills in per-move clock times for the time-pressure charts. Other classifications are kept as stored. Run it after changing the rules, or once after upgrading. |
-| **Full re-analysis** | Re-runs Stockfish on every game (about 30–60 minutes for 20k games). Recomputes all evaluations and classifications with the current rules, and stores the engine's second-best line so great moves can be detected for every game. Older analyses used slightly different thresholds, so historical stats shift a little. |
+| **Full re-analysis** | Re-runs Stockfish on every game (about 1¾ hours for ~22k games on Google Cloud; measured at 3.8 games/s on the 8-vCPU worker). Recomputes all evaluations and classifications with the current rules, and stores the engine's second-best line so great moves can be detected for every game. Older analyses used slightly different thresholds, so historical stats shift a little. |
 
 Locally, runs execute in the `jobs` service; on Google Cloud, in the Cloud Run worker job. Only one run is active at a time, and queued runs can be cancelled. The **Recent runs** table shows live progress, duration, result and who started each run, including CLI and scheduled runs.
 
@@ -307,11 +307,13 @@ chess-insights/
 ├── docker-compose.singlestore.yml   # Override: run against the local SingleStore container
 ├── docker-compose.external-db.yml   # Override: run against an external/cloud database (no local DB)
 ├── Dockerfile.app                   # Cloud image: React build + FastAPI in one container
-├── Dockerfile.worker                # Python 3.12 + Stockfish: ingestion, analysis, migration
+├── Dockerfile.worker                # Python 3.12 + Stockfish (official AVX2 build on x86): ingestion, analysis, migration
+├── docker/engine-wrapper.sh         # Picks the AVX2 Stockfish build when the CPU supports it
 ├── init.sql / init_singlestore.sql  # Initial schemas (Postgres / SingleStore columnstore)
 ├── ingest.py                        # Chess.com fetcher, parallel Stockfish analysis, run executor (--listen)
 ├── migrate_pg_to_singlestore.py     # Postgres → SingleStore batch migration
 ├── run-worker.sh                    # Build and run a one-off worker (ENV_FILE=... supported)
+├── scripts/colima-singlestore.sh    # Start/verify Colima with Rosetta for the SingleStore container
 ├── .env.example                     # Configuration template
 ├── .gcloudignore / .dockerignore    # Keep secrets and build output out of uploads and images
 ├── backend/
@@ -389,7 +391,7 @@ cd terraform && ./deploy.sh
 * **No games after `docker compose up`:** ingestion only runs when requested. Use **Data → Start sync** (or `./run-worker.sh 4`).
 * **Data page run stays *queued* locally:** the `jobs` service isn't running. Start it with `docker compose up -d jobs`.
 * **Chess.com `HTTP 429` / `403`:** set a real `CONTACT_EMAIL`. Requests are throttled and retried automatically.
-* **SingleStore container restarts with `Fatal glibc error: CPU does not support x86-64-v3` (Apple Silicon):** `singlestoredb-dev` images after `0.2.62` require x86-64-v3 (AVX2), which neither QEMU nor Rosetta provides. Set `SINGLESTORE_IMAGE_TAG=0.2.62` (engine 9.0), or use a SingleStore Free Shared Tier workspace (Option 3).
+* **SingleStore container restarts with `Fatal glibc error: CPU does not support x86-64-v3` (Apple Silicon):** `singlestoredb-dev` images after `0.2.62` require x86-64-v3 (AVX2), which neither QEMU nor Rosetta provides. Set `SINGLESTORE_IMAGE_TAG=0.2.62` (engine 9.0), or use a SingleStore Free Shared Tier workspace (Option 3). Colima users can run `./scripts/colima-singlestore.sh --check` to verify their setup.
 * **A container dies with `Illegal instruction` (Apple Silicon):** `cryptography` 47+ arm64 wheels crash in Linux VMs on Apple Silicon. `backend/requirements.txt` pins `cryptography<47`; keep that pin.
 * **Cloud SingleStore `Access denied`:** URL-encode the password in the DSN and keep `?ssl_verify_cert=true&ssl_verify_identity=true`; free-tier users require TLS.
 * **`In order to use shared tier you need to select a database by default`:** the DSN must name the workspace database after the port.

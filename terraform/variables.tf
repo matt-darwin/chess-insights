@@ -177,9 +177,9 @@ variable "worker_memory" {
 }
 
 variable "worker_timeout" {
-  description = "Max execution duration for the Cloud Run Job (a full re-analysis of ~20k games takes 30-60 min)"
+  description = "Max execution duration for the Cloud Run Job (a full re-analysis of ~22k games takes about 1.75 h)"
   type        = string
-  default     = "10800s"
+  default     = "14400s"
 }
 
 variable "chess_username" {
@@ -193,9 +193,9 @@ variable "contact_email" {
 }
 
 variable "analysis_workers" {
-  description = "Parallel Stockfish worker processes inside the Cloud Run Job (recommend cpu - 1 = 7)"
+  description = "Parallel Stockfish worker processes inside the Cloud Run Job (one per vCPU)"
   type        = number
-  default     = 7
+  default     = 8
 }
 
 variable "engine_nodes" {
