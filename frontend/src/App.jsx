@@ -521,13 +521,16 @@ export default function App() {
         {/* Header & Multi-Control Filter Bar */}
         <header className="bg-slate-900 border border-slate-800 p-4 short:p-3 rounded-xl space-y-4 short:space-y-3">
           <div className="flex flex-col md:flex-row md:items-center short:flex-row short:items-center justify-between gap-4 short:gap-2">
-            <div>
+            <div className="flex items-center gap-3 short:gap-2">
+              <img src="/logo.svg" alt="" className="w-11 h-11 short:w-8 short:h-8 shrink-0" />
+              <div>
               <h1 className="text-2xl short:text-lg font-bold tracking-tight text-emerald-400">
                 Chess Insights
               </h1>
               <p className="text-xs text-slate-400">
                 {summary?.analyzed_games ?? 0} of {summary?.total_games ?? 0} games analyzed with Stockfish
               </p>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">

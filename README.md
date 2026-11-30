@@ -323,6 +323,7 @@ chess-insights/
 ├── scripts/colima-singlestore.sh    # Start/verify Colima with Rosetta for the SingleStore container
 ├── .env.example                     # Configuration template
 ├── .gcloudignore / .dockerignore    # Keep secrets and build output out of uploads and images
+├── branding/                        # Logo source (logo.svg) + PNGs (logo-120.png for the Google OAuth branding page)
 ├── backend/
 │   ├── main.py                      # FastAPI API (+ serves the React build when STATIC_DIR is set)
 │   ├── auth.py                      # IAP JWT verification and admin checks (AUTH_MODE=iap)
