@@ -329,12 +329,12 @@ export default function DataPage() {
               current rules, and stores the second-best line so great moves can be detected everywhere.
             </p>
             <p className="text-[11px] text-amber-300/80">
-              Slow: roughly 30–60 minutes for 20k games. Classifications from older analyses (which used different
+              Slow: about 1¾ hours on Google Cloud for ~22k games (around 3.8 games per second). Classifications from older analyses (which used different
               thresholds) will change, so historical stats shift slightly.
             </p>
             <button
               onClick={() => {
-                if (window.confirm("Re-run Stockfish on every game? This takes 30–60 minutes and recomputes all classifications.")) {
+                if (window.confirm("Re-run Stockfish on every game? This takes about 1¾ hours for ~22k games and recomputes all classifications.")) {
                   startRun("reanalyze");
                 }
               }}

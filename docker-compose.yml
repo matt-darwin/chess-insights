@@ -69,7 +69,7 @@ services:
     environment:
       DB_BACKEND: ${DB_BACKEND:-postgres}
       DB_DSN: ${DOCKER_DB_DSN:-postgresql://chess_user:chess_password@postgres:5432/chess_insights}
-      STOCKFISH_PATH: /usr/games/stockfish
+      STOCKFISH_PATH: /usr/local/bin/stockfish
 
   worker:
     build:
@@ -82,7 +82,7 @@ services:
     environment:
       DB_BACKEND: ${DB_BACKEND:-postgres}
       DB_DSN: ${DOCKER_DB_DSN:-postgresql://chess_user:chess_password@postgres:5432/chess_insights}
-      STOCKFISH_PATH: /usr/games/stockfish
+      STOCKFISH_PATH: /usr/local/bin/stockfish
       ONLY_LATEST_ARCHIVE: ${ONLY_LATEST_ARCHIVE:-false}
       ARCHIVES_LIMIT: ${ARCHIVES_LIMIT:-0}
       SYNC_ONLY: ${SYNC_ONLY:-false}

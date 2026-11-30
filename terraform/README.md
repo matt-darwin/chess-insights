@@ -6,7 +6,7 @@ This directory deploys Chess Insights to Google Cloud with Terraform. The deploy
 | :--- | :--- | :--- |
 | **App** (`chess-insights-app`) | Cloud Run service (1 vCPU, 512 MiB, `min_instances = 0`) | React dashboard + FastAPI in one container (`Dockerfile.app`) |
 | **Sign-in** | Identity-Aware Proxy (IAP) on the Cloud Run service | Google sign-in. Only accounts in `iap_members` get in; the service has no public access |
-| **Worker** (`chess-insights-worker`) | Cloud Run job (8 vCPU, 8 GiB, 7 Stockfish processes) | Started from the dashboard's Data page or Cloud Scheduler; billed only while running |
+| **Worker** (`chess-insights-worker`) | Cloud Run job (8 vCPU, 8 GiB, 8 Stockfish processes using the official AVX2 build) | Started from the dashboard's Data page or Cloud Scheduler; billed only while running |
 | **Scheduler** *(optional)* | Cloud Scheduler | Daily incremental sync (`enable_scheduler = true`) |
 | **Images** | Artifact Registry (`chess-insights`) | Keeps the 3 most recent versions |
 | **Secrets** | Secret Manager (`chess-insights-db-dsn`) | Database connection string, readable only by the app and worker |
@@ -204,7 +204,7 @@ For one person's usage this normally stays within the free tiers:
 
 | Item | Free allowance | Typical use |
 | :--- | :--- | :--- |
-| Cloud Run (app + worker job) | 180k vCPU-seconds and 360k GiB-seconds per month | Daily syncs of a few minutes on 8 vCPU ≈ 45k vCPU-s/month; a full re-analysis (30–60 min) ≈ 15–30k vCPU-s; *Reclassify moves* ≈ 1k |
+| Cloud Run (app + worker job) | 180k vCPU-seconds and 360k GiB-seconds per month | Daily syncs of a few minutes on 8 vCPU ≈ 45k vCPU-s/month; a full re-analysis of ~22k games ≈ 1¾ h ≈ 50k vCPU-s (about $1 if past the free tier); *Reclassify moves* ≈ 1k |
 | Cloud Build | 2,500 build-minutes per month | ~2 minutes per deploy |
 | Artifact Registry | 0.5 GB storage | Cleanup keeps 3 versions per image |
 | Secret Manager, IAP, Cloud Scheduler | 6 secret versions / free / 3 jobs | 1 secret / 1 service / ≤1 job |

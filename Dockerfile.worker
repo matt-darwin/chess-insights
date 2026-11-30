@@ -1,8 +1,25 @@
 FROM python:3.12-slim
 
+# Debian's Stockfish (generic build). Keep SF_VERSION below in sync with this package so
+# both builds produce the same evaluations.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends stockfish && \
     rm -rf /var/lib/apt/lists/*
+
+# On x86-64 (Cloud Run), add the official AVX2 build of the same Stockfish version: about
+# twice as fast as Debian's generic build. Checksum-pinned. ARM builds (Apple Silicon) skip
+# this and use Debian's build. The wrapper picks AVX2 only when the CPU supports it.
+ARG SF_VERSION=17.1
+ARG SF_AVX2_SHA256=09e953222dbe80aaea5c33dab265413b295cb8376418445c877708c61e31987d
+RUN if [ "$(uname -m)" = "x86_64" ]; then \
+      python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/official-stockfish/Stockfish/releases/download/sf_${SF_VERSION}/stockfish-ubuntu-x86-64-avx2.tar', '/tmp/sf.tar')" && \
+      echo "${SF_AVX2_SHA256}  /tmp/sf.tar" | sha256sum -c - && \
+      tar -xf /tmp/sf.tar -C /tmp stockfish/stockfish-ubuntu-x86-64-avx2 && \
+      install -m 0755 /tmp/stockfish/stockfish-ubuntu-x86-64-avx2 /usr/local/bin/stockfish-avx2 && \
+      rm -rf /tmp/sf.tar /tmp/stockfish; \
+    fi
+COPY docker/engine-wrapper.sh /usr/local/bin/stockfish
+ENV STOCKFISH_PATH=/usr/local/bin/stockfish
 
 WORKDIR /app
 COPY requirements.txt .

@@ -406,7 +406,7 @@ resource "google_cloud_run_v2_job" "worker" {
 
         env {
           name  = "STOCKFISH_PATH"
-          value = "/usr/games/stockfish"
+          value = "/usr/local/bin/stockfish" # wrapper: official AVX2 build when supported
         }
 
         env {
