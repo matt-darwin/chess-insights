@@ -174,7 +174,9 @@ export default function DataPage() {
     <div className="min-h-screen bg-slate-950 text-slate-100 p-3 sm:p-6 short:p-2 font-sans">
       <div className="max-w-4xl mx-auto space-y-6">
         <header className="flex items-center justify-between gap-4">
-          <div>
+          <div className="flex items-center gap-3">
+            <img src="/logo.svg" alt="" className="w-10 h-10 shrink-0" />
+            <div>
             <h1 className="text-2xl font-bold tracking-tight text-emerald-400">Data</h1>
             <p className="text-xs text-slate-400">
               Import games from Chess.com and maintain move classifications
@@ -182,6 +184,7 @@ export default function DataPage() {
                 <span className="text-slate-500"> · Signed in as {status.user_email}</span>
               )}
             </p>
+            </div>
           </div>
           <a
             href="#/"
