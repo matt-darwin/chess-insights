@@ -100,6 +100,7 @@ const CLASS_BADGES = {
   best: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
   good: "bg-sky-500/20 text-sky-300 border-sky-500/40",
   inaccuracy: "bg-yellow-500/20 text-yellow-300 border-yellow-500/40",
+  miss: "bg-pink-500/20 text-pink-300 border-pink-500/40",
   mistake: "bg-orange-500/20 text-orange-300 border-orange-500/40",
   blunder: "bg-rose-500/20 text-rose-300 border-rose-500/40",
 };
@@ -108,6 +109,7 @@ const CLASS_SHORT_LABELS = {
   brilliant: "!! Brill",
   great: "! Great",
   inaccuracy: "?! Inacc",
+  miss: "✕ Miss",
   mistake: "? Mistake",
   blunder: "?? Blunder",
 };
@@ -115,6 +117,7 @@ const CLASS_SHORT_LABELS = {
 const MARKER_COLORS = {
   brilliant: "#22d3ee",
   great: "#3b82f6",
+  miss: "#ec4899",
   mistake: "#fb923c",
   blunder: "#f43f5e",
 };
@@ -276,8 +279,8 @@ export default function GameModal({
 
   const moveCounts = useMemo(() => {
     const counts = {
-      me: { brilliant: 0, great: 0, inaccuracy: 0, mistake: 0, blunder: 0 },
-      opp: { brilliant: 0, great: 0, inaccuracy: 0, mistake: 0, blunder: 0 },
+      me: { brilliant: 0, great: 0, inaccuracy: 0, miss: 0, mistake: 0, blunder: 0 },
+      opp: { brilliant: 0, great: 0, inaccuracy: 0, miss: 0, mistake: 0, blunder: 0 },
     };
     const isWhite = game?.player_color === "white";
     for (const mv of detail?.moves || []) {
@@ -389,11 +392,11 @@ export default function GameModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 short:p-1"
       onClick={onClose}
     >
       <div
-        className="bg-slate-900 border border-slate-700 rounded-2xl max-w-5xl w-full max-h-[92vh] overflow-y-auto p-6 shadow-2xl space-y-5"
+        className="bg-slate-900 border border-slate-700 rounded-2xl max-w-5xl w-full max-h-[92dvh] short:max-h-[100dvh] overflow-y-auto p-4 sm:p-6 short:p-3 shadow-2xl space-y-5 short:space-y-3"
         onClick={(e) => e.stopPropagation()}
       >
         {loading || !game ? (
@@ -401,7 +404,7 @@ export default function GameModal({
         ) : (
           <>
             {/* Top Bar */}
-            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800 pb-4">
+            <div className="flex flex-wrap items-start justify-between gap-4 short:gap-2 border-b border-slate-800 pb-4 short:pb-2">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span
@@ -479,10 +482,10 @@ export default function GameModal({
             </div>
 
             {/* Main Replay Grid */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="grid grid-cols-1 lg:grid-cols-12 short:grid-cols-12 gap-6 short:gap-3">
               {/* Left: Fixed-Grid Chessboard + Controls */}
-              <div className="lg:col-span-5 flex flex-col items-center space-y-3">
-                <div className="w-full max-w-[360px] aspect-square grid grid-cols-8 grid-rows-8 border-2 border-slate-700 rounded-lg overflow-hidden shadow-lg select-none">
+              <div className="lg:col-span-5 short:col-span-5 flex flex-col items-center space-y-3">
+                <div className="w-full max-w-[360px] short:max-w-[calc(100dvh-7.5rem)] aspect-square grid grid-cols-8 grid-rows-8 border-2 border-slate-700 rounded-lg overflow-hidden shadow-lg select-none">
                   {displayRows.map((row, rIdx) => {
                     const actualRank = flipped ? rIdx : 7 - rIdx;
                     const displayCols = flipped ? [...row].reverse() : row;
@@ -562,7 +565,7 @@ export default function GameModal({
                 </div>
 
                 {/* Accuracy Comparison, Move Quality Tallies & Active Move Callout */}
-                <div className="w-full max-w-[360px] bg-slate-800/70 border border-slate-700/70 rounded-lg p-3 text-xs space-y-2">
+                <div className="w-full max-w-[360px] short:max-w-none bg-slate-800/70 border border-slate-700/70 rounded-lg p-3 text-xs space-y-2">
                   <div className="border-b border-slate-700/60 pb-2 space-y-1">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1.5">
@@ -629,6 +632,9 @@ export default function GameModal({
                           <span className="text-blue-400">{moveCounts.me.great}!</span>
                         )}
                         <span className="text-rose-400">{moveCounts.me.blunder}B</span>
+                        {moveCounts.me.miss > 0 && (
+                          <span className="text-pink-400">{moveCounts.me.miss}✕</span>
+                        )}
                         <span className="text-orange-400">{moveCounts.me.mistake}M</span>
                         <span className="text-yellow-400">{moveCounts.me.inaccuracy}I</span>
                       </div>
@@ -643,6 +649,9 @@ export default function GameModal({
                           <span className="text-blue-400">{moveCounts.opp.great}!</span>
                         )}
                         <span className="text-rose-400">{moveCounts.opp.blunder}B</span>
+                        {moveCounts.opp.miss > 0 && (
+                          <span className="text-pink-400">{moveCounts.opp.miss}✕</span>
+                        )}
                         <span className="text-orange-400">{moveCounts.opp.mistake}M</span>
                         <span className="text-yellow-400">{moveCounts.opp.inaccuracy}I</span>
                       </div>
@@ -683,7 +692,7 @@ export default function GameModal({
               </div>
 
               {/* Right: Evaluation Graph (Move Pairs + Key Move Markers + Active Position Line) & Two-Column Move List */}
-              <div className="lg:col-span-7 flex flex-col space-y-4">
+              <div className="lg:col-span-7 short:col-span-7 flex flex-col space-y-4 min-w-0">
                 <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                     <span className="text-xs font-medium text-slate-400">

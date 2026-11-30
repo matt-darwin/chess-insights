@@ -28,6 +28,7 @@ except ImportError:  # flat layout inside the API container
 
 TASK_SYNC = "sync"
 TASK_RECLASSIFY = "reclassify"
+TASK_REANALYZE = "reanalyze"
 
 # mode -> (archive scope, run Stockfish?). "only_latest" fetches the two most recent
 # monthly archives (see ingest.RECENT_ARCHIVES) to cover month boundaries.

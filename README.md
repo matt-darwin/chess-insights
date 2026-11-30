@@ -155,7 +155,8 @@ Click **Data** in the dashboard header (`/#/data`):
 | **Last two months** *(default)* | Fetches this month's and last month's archives and runs Stockfish on new games. Covering last month means games played just before a month boundary aren't missed. |
 | **Full history** | Fetches every monthly archive and analyzes anything not yet analyzed. Use for the first import. |
 | **Sync only (no Stockfish)** | Fetches the last two months' games without engine analysis. Ratings, openings and Chess.com accuracies appear immediately. |
-| **Reclassify brilliant moves** | Re-applies the brilliant-sacrifice rules to all analyzed games using stored evaluations (about 1.5 minutes for 22k games). Run it after changing the classification rules. |
+| **Reclassify moves** | Re-applies the **brilliant**, **great** and **miss** rules to all analyzed games from stored evaluations, with no engine run (about 2 minutes for 22k games). It also fills in per-move clock times for the time-pressure charts. Other classifications are kept as stored. Run it after changing the rules, or once after upgrading. |
+| **Full re-analysis** | Re-runs Stockfish on every game (about 30–60 minutes for 20k games). Recomputes all evaluations and classifications with the current rules, and stores the engine's second-best line so great moves can be detected for every game. Older analyses used slightly different thresholds, so historical stats shift a little. |
 
 Locally, runs execute in the `jobs` service; on Google Cloud, in the Cloud Run worker job. Only one run is active at a time, and queued runs can be cancelled. The **Recent runs** table shows live progress, duration, result and who started each run, including CLI and scheduled runs.
 
@@ -216,6 +217,29 @@ All charts and tables respond dynamically to the top filter bar—and **clicking
 * **Time of Day & Game Length:** Performance by UTC hour and game move count.
 * **Opening Repertoire & Mistake Explorer:** Win rates, Chess.com vs. Lichess accuracies for both sides, book-exit tracking (`Left Book First`), and recurring opening mistakes/blunders grouped by family and variant.
 * **Games Explorer:** Paginated, filterable game log with move counts, book depth, dual-scale accuracies, and one-click replay.
+
+### Time Management
+A section below the openings analysis shows how you use your clock. It follows the dashboard's filters, and daily games are excluded:
+* **Summary:** average move time, average thinking time on blunders vs good moves, the share of moves played in time pressure, and blunders made in time pressure. Time pressure means under 20 s on the clock by default; choose 10, 20, 30 or 60 s.
+* **Average Time per Move:** your time per move number against your opponents'.
+* **Thinking Time by Move Quality:** average seconds spent on brilliant, great, best, good, inaccuracy, miss, mistake and blunder moves.
+* **Blunders vs Clock Left:** blunder rate (and mistakes + misses + blunders) by time remaining before the move. Buckets under the time-pressure threshold are highlighted, and opponents are shown for comparison.
+* **Blunders vs Thinking Time:** how often a move is a blunder for each amount of thinking time.
+* **Recent Blunders Under N s:** your latest time-pressure blunders; click one to replay the game.
+
+The clock charts need per-move clock times: newly analyzed games have them, and **Data → Reclassify moves** adds them for existing games.
+
+### Move Classifications
+| Class | Meaning |
+| :--- | :--- |
+| `!!` Brilliant | A genuine sacrifice that is (nearly) the best move, without leaving a bad position. |
+| `!` Great | The best move when every alternative was much worse (the only good move), or a move that swings the game across a critical threshold. Needs the engine's second-best line. |
+| Best / Good | Win probability drop of up to 2% / 5% (older analyses: 2.5% / 6%). |
+| `?!` Inaccuracy, `?` Mistake, `??` Blunder | Drops of up to 10%, up to 20%, and more (older analyses: 12%, 25%). |
+| `✕` Miss | Failing to punish an opponent's error. Their move gave away at least 10% and left you at 60%+, then your reply gave back at least 10% without leaving you losing (under 40%); otherwise it stays a mistake or blunder. |
+
+### Mobile
+The dashboard works on phones in both orientations. Below desktop width the secondary filters fold behind a **Filters** button. In landscape, charts are sized to fit the screen and paired two-up, and the game replay shows the board beside the analysis.
 
 ### Data Page: Sync & Reclassify
 Click **Data** in the header to import games, run Stockfish and reclassify moves. See [Loading & Analyzing Games](#loading--analyzing-games).
@@ -295,12 +319,15 @@ chess-insights/
 │   ├── auth.py                      # IAP JWT verification and admin checks (AUTH_MODE=iap)
 │   ├── db.py                        # Postgres/SingleStore adapter and SQL dialect helpers
 │   ├── jobs.py                      # sync_runs table, run lifecycle, dispatch (queue / Cloud Run)
-│   ├── brilliance.py                # Brilliant-sacrifice detection and reclassification
+│   ├── classification.py            # Move classification rules (shared by analysis and reclassification)
+│   ├── reclassify.py                # Re-apply brilliant/great/miss rules and fill clock times (no engine)
+│   ├── brilliance.py                # Brilliant-sacrifice detection
 │   └── Dockerfile, requirements.txt
 ├── frontend/
 │   ├── src/Root.jsx                 # Hash router: dashboard (#/) and Data page (#/data)
 │   ├── src/App.jsx                  # Analytics dashboard, filters and game explorer
-│   ├── src/DataPage.jsx             # Start syncs / reclassification, run history
+│   ├── src/DataPage.jsx             # Start syncs / reclassification / re-analysis, run history
+│   ├── src/TimeInsights.jsx         # Time-management charts
 │   ├── src/GameModal.jsx            # Board replay, eval chart and move breakdown
 │   └── Dockerfile, nginx.conf.template  # Local: Nginx serves the build and proxies /api/*
 └── terraform/                       # Google Cloud deployment; see terraform/README.md
@@ -331,7 +358,8 @@ Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs) (loca
 | `GET` | `/api/games` | Paginated game list supporting all dashboard filters. |
 | `GET` | `/api/games/{game_id}` | Game metadata, PGN, accuracies and ply-by-ply evaluations. |
 | `GET` | `/api/admin/status` | Sync modes, signed-in user, admin rights, the active run and the 20 most recent runs. |
-| `POST` | `/api/admin/runs` | Start a run: `{"task": "sync", "mode": "latest" \| "full" \| "sync_only"}` or `{"task": "reclassify"}`. `409` if a run is active. |
+| `GET` | `/api/time-insights` | Move times, time by move quality, error rates by clock left / thinking time, and recent time-pressure blunders. Accepts all dashboard filters plus `pressure_seconds` (default `20`). |
+| `POST` | `/api/admin/runs` | Start a run: `{"task": "sync", "mode": "latest" \| "full" \| "sync_only"}`, `{"task": "reclassify"}` or `{"task": "reanalyze"}`. `409` if a run is active. |
 | `POST` | `/api/admin/runs/{run_id}/cancel` | Cancel a queued run. |
 
 With `AUTH_MODE=iap`, every endpoint except `/api/health` requires a valid IAP identity, and the `POST` endpoints require an admin email.

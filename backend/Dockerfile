@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY __init__.py auth.py brilliance.py db.py jobs.py main.py ./
+COPY *.py ./
 
 EXPOSE 8000
 

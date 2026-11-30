@@ -65,6 +65,8 @@ MOVE_COLUMNS = [
     "classification",
     "time_spent_sec",
     "is_player",
+    "clock_sec",
+    "alt_eval_cp",
 ]
 
 
@@ -171,7 +173,10 @@ def _migrate_moves(
     batch_size: int,
 ) -> int:
     pg_cols = _get_pg_table_columns(pg_conn, "moves")
-    select_exprs = [col if col in pg_cols else f"TRUE AS {col}" for col in MOVE_COLUMNS]
+    move_defaults = {"is_player": "TRUE"}
+    select_exprs = [
+        col if col in pg_cols else f"{move_defaults.get(col, 'NULL')} AS {col}" for col in MOVE_COLUMNS
+    ]
     select_sql = f"SELECT {', '.join(select_exprs)} FROM moves ORDER BY game_id ASC, ply ASC"
     upsert_sql = _build_s2_upsert_sql("moves", MOVE_COLUMNS, {"game_id", "ply"})
 

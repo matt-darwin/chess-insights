@@ -12,7 +12,7 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY backend/__init__.py backend/auth.py backend/brilliance.py backend/db.py backend/jobs.py backend/main.py ./
+COPY backend/*.py ./
 COPY --from=ui /ui/dist ./static
 ENV STATIC_DIR=/app/static
 EXPOSE 8080

@@ -177,9 +177,9 @@ variable "worker_memory" {
 }
 
 variable "worker_timeout" {
-  description = "Max execution duration for the Cloud Run Job"
+  description = "Max execution duration for the Cloud Run Job (a full re-analysis of ~20k games takes 30-60 min)"
   type        = string
-  default     = "3600s"
+  default     = "10800s"
 }
 
 variable "chess_username" {

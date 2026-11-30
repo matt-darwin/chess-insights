@@ -191,6 +191,7 @@ Choose one:
 | Let someone start syncs | Add their email to `admin_emails`, then `terraform apply` |
 | Turn on the daily sync | `enable_scheduler = true` (optionally `scheduler_cron`, `scheduler_time_zone`), then `terraform apply` |
 | Run a sync from the CLI | `eval "$(terraform output -raw run_incremental_sync_command)"` (last two months) |
+| After upgrading | Open **Data** and run **Reclassify moves** once: it adds misses, refreshes brilliant/great, and fills clock times for the time-pressure charts |
 | Worker run history | `gcloud run jobs executions list --job chess-insights-worker --region us-east4` |
 | Logs | Cloud console → Cloud Run → service / job → Logs, or `gcloud logging read 'resource.type="cloud_run_job"' --limit 50` |
 | Tear down | `terraform destroy`. Then delete the OAuth client / consent screen in the console, and the database in SingleStore or Neon if no longer needed |
@@ -203,7 +204,7 @@ For one person's usage this normally stays within the free tiers:
 
 | Item | Free allowance | Typical use |
 | :--- | :--- | :--- |
-| Cloud Run (app + worker job) | 180k vCPU-seconds and 360k GiB-seconds per month | Daily syncs of a few minutes on 8 vCPU ≈ 45k vCPU-s/month; a full re-analysis ≈ 15–20k vCPU-s |
+| Cloud Run (app + worker job) | 180k vCPU-seconds and 360k GiB-seconds per month | Daily syncs of a few minutes on 8 vCPU ≈ 45k vCPU-s/month; a full re-analysis (30–60 min) ≈ 15–30k vCPU-s; *Reclassify moves* ≈ 1k |
 | Cloud Build | 2,500 build-minutes per month | ~2 minutes per deploy |
 | Artifact Registry | 0.5 GB storage | Cleanup keeps 3 versions per image |
 | Secret Manager, IAP, Cloud Scheduler | 6 secret versions / free / 3 jobs | 1 secret / 1 service / ≤1 job |

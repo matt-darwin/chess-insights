@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS moves (
     classification VARCHAR(16),
     time_spent_sec REAL,
     is_player BOOLEAN DEFAULT TRUE,
+    clock_sec REAL,           -- clock remaining after the move (from [%clk])
+    alt_eval_cp INTEGER,      -- second-best engine line before the move (player POV)
     PRIMARY KEY (game_id, ply)
 );
 

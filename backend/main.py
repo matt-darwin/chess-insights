@@ -222,7 +222,7 @@ def build_game_move_stats_sql(game_id_filter: str = "") -> str:
                 )
             END AS prev_player_eval,
             MIN(CASE
-                WHEN mv.classification IN ('inaccuracy', 'mistake', 'blunder')
+                WHEN mv.classification IN ('inaccuracy', 'mistake', 'blunder', 'miss')
                   OR COALESCE(mv.win_pct_drop, 0) > 3.5
                 THEN mv.ply
             END) OVER (PARTITION BY mv.game_id) AS first_dev_ply,
@@ -432,7 +432,7 @@ def start_run(req: RunRequest, request: Request, x_admin_token: Optional[str] = 
         mode = req.mode or jobs.DEFAULT_SYNC_MODE
         if mode not in jobs.SYNC_MODES:
             raise HTTPException(status_code=400, detail=f"Unknown sync mode '{mode}'")
-    elif req.task == jobs.TASK_RECLASSIFY:
+    elif req.task in (jobs.TASK_RECLASSIFY, jobs.TASK_REANALYZE):
         mode = None
     else:
         raise HTTPException(status_code=400, detail=f"Unknown task '{req.task}'")
@@ -631,7 +631,7 @@ def build_filters(
             m_sub_clauses.append("m_flt.classification = %s")
             params.append(mistake_classification)
         else:
-            m_sub_clauses.append("m_flt.classification IN ('inaccuracy', 'mistake', 'blunder')")
+            m_sub_clauses.append("m_flt.classification IN ('inaccuracy', 'mistake', 'blunder', 'miss')")
         clauses.append(f"EXISTS (SELECT 1 FROM moves m_flt WHERE {' AND '.join(m_sub_clauses)})")
 
     return " AND ".join(clauses), params
@@ -1399,7 +1399,7 @@ def _compute_insights_payload(
                 WHERE {where_sql}
                   AND m.is_player = TRUE
                   AND m.phase = 'opening'
-                  AND m.classification IN ('inaccuracy', 'mistake', 'blunder')
+                  AND m.classification IN ('inaccuracy', 'mistake', 'blunder', 'miss')
                 GROUP BY g.player_color, g.eco_code, g.opening_name, {move_num_expr}, m.move_san, m.classification
                 ORDER BY occurrences DESC, g.player_color, g.eco_code, g.opening_name, move_num, m.move_san, m.classification
                 """,
@@ -1439,7 +1439,7 @@ def _compute_insights_payload(
                     "loss_pct": round(l_pct, 1),
                 })
 
-            sev_rank = {"blunder": 1, "mistake": 2, "inaccuracy": 3}
+            sev_rank = {"blunder": 1, "mistake": 2, "miss": 3, "inaccuracy": 4}
             opening_mistakes = []
             for magg in mistake_fam_map.values():
                 occ_tot = magg["occurrences"] or 1
@@ -1804,6 +1804,7 @@ def _compute_insights_payload(
                 "best": round(100 * counts.get("best", 0) / total, 1),
                 "good": round(100 * counts.get("good", 0) / total, 1),
                 "inaccuracy": round(100 * counts.get("inaccuracy", 0) / total, 1),
+                "miss": round(100 * counts.get("miss", 0) / total, 1),
                 "mistake": round(100 * counts.get("mistake", 0) / total, 1),
                 "blunder": round(100 * counts.get("blunder", 0) / total, 1),
                 "total_moves": sum(counts.values()),
@@ -2012,6 +2013,229 @@ def get_insights(
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+
+CLASS_ORDER = ["brilliant", "great", "best", "good", "inaccuracy", "miss", "mistake", "blunder"]
+NON_ERROR_CLASSES = ("brilliant", "great", "best", "good")
+CLOCK_BUCKETS = [(0, "<10s"), (1, "10–20s"), (2, "20–30s"), (3, "30–60s"), (4, "1–2 min"), (5, "2+ min")]
+THINK_BUCKETS = [(0, "<2s"), (1, "2–5s"), (2, "5–10s"), (3, "10–20s"), (4, "20–60s"), (5, "60s+")]
+
+
+def _pct(part, whole) -> Optional[float]:
+    return round(100.0 * part / whole, 1) if whole else None
+
+
+@app.get("/api/time-insights")
+def get_time_insights(
+    time_class: Optional[str] = Query("all"),
+    color: Optional[str] = Query("all"),
+    days: Optional[int] = Query(0),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    eco_code: Optional[str] = Query(None),
+    opening_family: Optional[str] = Query("all"),
+    opening_name: Optional[str] = Query("all"),
+    my_acc_bucket: Optional[str] = Query("all"),
+    opp_acc_bucket: Optional[str] = Query("all"),
+    acc_diff_bucket: Optional[str] = Query("all"),
+    loss_cause: Optional[str] = Query("all"),
+    win_cause: Optional[str] = Query("all"),
+    win_termination: Optional[str] = Query("all"),
+    game_flow: Optional[str] = Query("all"),
+    move_bucket: Optional[str] = Query("all"),
+    accuracy_scale: Optional[str] = Query("chesscom"),
+    mistake_move_num: Optional[int] = Query(None),
+    mistake_move_san: Optional[str] = Query(None),
+    mistake_classification: Optional[str] = Query("all"),
+    end_phase: Optional[str] = Query("all"),
+    endgame_entry: Optional[str] = Query("all"),
+    opp_rating_bucket: Optional[str] = Query("all"),
+    pressure_seconds: int = Query(20, ge=1, le=600),
+):
+    """Time-management analytics: move times, time per move quality, and time-pressure errors.
+
+    Daily games are excluded. "Clock left" is the clock *before* the move
+    (clock_sec after the move + time spent). Book plies (<= 8) are excluded from quality stats.
+    """
+    where_sql, params = build_filters(
+        time_class, color, days, start_date, end_date, eco_code, opening_family, opening_name,
+        my_acc_bucket, opp_acc_bucket, acc_diff_bucket, loss_cause, win_cause, win_termination,
+        game_flow, move_bucket, accuracy_scale, mistake_move_num, mistake_move_san,
+        mistake_classification, end_phase, endgame_entry, opp_rating_bucket,
+    )
+    gms_join = f" LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id" if "gms." in where_sql else ""
+    from_sql = f"moves m JOIN games g ON g.game_id = m.game_id{gms_join}"
+    base_where = f"({where_sql}) AND g.time_class <> 'daily' AND m.time_spent_sec IS NOT NULL"
+    eval_where = f"{base_where} AND m.ply > 8"
+    clock_before = "(m.clock_sec + m.time_spent_sec)"
+    move_num = db.sql_int_cast("CEIL(m.ply / 2.0)", backend=DB_BACKEND)
+    rnd = lambda e: db.sql_round(e, 1, backend=DB_BACKEND)  # noqa: E731
+    errors_sql = "('mistake', 'miss', 'blunder')"
+
+    try:
+        with db.connect(dict_rows=True, backend=DB_BACKEND) as conn, conn.cursor() as cur:
+            # 1. Average time per move number
+            db.execute(cur, f"""
+                SELECT {move_num} AS move_num,
+                       {rnd("AVG(CASE WHEN m.is_player = TRUE THEN m.time_spent_sec END)")} AS my_avg,
+                       {rnd("AVG(CASE WHEN m.is_player = FALSE THEN m.time_spent_sec END)")} AS opp_avg,
+                       COUNT(CASE WHEN m.is_player = TRUE THEN 1 END) AS my_moves
+                FROM {from_sql}
+                WHERE {base_where} AND {move_num} <= 60
+                GROUP BY 1 ORDER BY 1
+            """, params)
+            by_move = [
+                {"move_num": int(r["move_num"]), "my_avg": _num(r["my_avg"]),
+                 "opp_avg": _num(r["opp_avg"]), "my_moves": int(r["my_moves"])}
+                for r in cur.fetchall()
+            ]
+
+            # 2. Average time per classification
+            db.execute(cur, f"""
+                SELECT m.classification AS cls, m.is_player AS is_player,
+                       {rnd("AVG(m.time_spent_sec)")} AS avg_time, COUNT(*) AS moves
+                FROM {from_sql}
+                WHERE {eval_where} AND m.classification IS NOT NULL
+                GROUP BY m.classification, m.is_player
+            """, params)
+            by_cls_raw: dict = {}
+            for r in cur.fetchall():
+                side = "my" if r["is_player"] not in (False, 0) else "opp"
+                by_cls_raw.setdefault(r["cls"], {})[side] = (_num(r["avg_time"]), int(r["moves"]))
+            by_classification = [
+                {
+                    "classification": c,
+                    "my_avg": by_cls_raw.get(c, {}).get("my", (None, 0))[0],
+                    "my_moves": by_cls_raw.get(c, {}).get("my", (None, 0))[1],
+                    "opp_avg": by_cls_raw.get(c, {}).get("opp", (None, 0))[0],
+                    "opp_moves": by_cls_raw.get(c, {}).get("opp", (None, 0))[1],
+                }
+                for c in CLASS_ORDER if c in by_cls_raw
+            ]
+
+            # 3. Error rates by clock left before the move
+            db.execute(cur, f"""
+                SELECT CASE WHEN {clock_before} < 10 THEN 0 WHEN {clock_before} < 20 THEN 1
+                            WHEN {clock_before} < 30 THEN 2 WHEN {clock_before} < 60 THEN 3
+                            WHEN {clock_before} < 120 THEN 4 ELSE 5 END AS bucket,
+                       m.is_player AS is_player,
+                       COUNT(*) AS moves,
+                       COUNT(CASE WHEN m.classification = 'blunder' THEN 1 END) AS blunders,
+                       COUNT(CASE WHEN m.classification IN {errors_sql} THEN 1 END) AS errors,
+                       {rnd("AVG(m.time_spent_sec)")} AS avg_time
+                FROM {from_sql}
+                WHERE {eval_where} AND m.clock_sec IS NOT NULL
+                GROUP BY 1, m.is_player
+            """, params)
+            clock_raw: dict = {}
+            for r in cur.fetchall():
+                side = "my" if r["is_player"] not in (False, 0) else "opp"
+                clock_raw[(int(r["bucket"]), side)] = r
+            by_clock = []
+            for key, label in CLOCK_BUCKETS:
+                my = clock_raw.get((key, "my")); opp = clock_raw.get((key, "opp"))
+                by_clock.append({
+                    "bucket": label,
+                    "my_moves": int(my["moves"]) if my else 0,
+                    "my_blunders": int(my["blunders"]) if my else 0,
+                    "my_blunder_rate": _pct(int(my["blunders"]), int(my["moves"])) if my else None,
+                    "my_error_rate": _pct(int(my["errors"]), int(my["moves"])) if my else None,
+                    "my_avg_time": _num(my["avg_time"]) if my else None,
+                    "opp_blunder_rate": _pct(int(opp["blunders"]), int(opp["moves"])) if opp else None,
+                    "opp_error_rate": _pct(int(opp["errors"]), int(opp["moves"])) if opp else None,
+                })
+
+            # 4. Blunder rate by thinking time (player)
+            t = "m.time_spent_sec"
+            db.execute(cur, f"""
+                SELECT CASE WHEN {t} < 2 THEN 0 WHEN {t} < 5 THEN 1 WHEN {t} < 10 THEN 2
+                            WHEN {t} < 20 THEN 3 WHEN {t} < 60 THEN 4 ELSE 5 END AS bucket,
+                       COUNT(*) AS moves,
+                       COUNT(CASE WHEN m.classification = 'blunder' THEN 1 END) AS blunders,
+                       COUNT(CASE WHEN m.classification IN {errors_sql} THEN 1 END) AS errors
+                FROM {from_sql}
+                WHERE {eval_where} AND m.is_player = TRUE
+                GROUP BY 1
+            """, params)
+            think_raw = {int(r["bucket"]): r for r in cur.fetchall()}
+            by_think_time = [
+                {
+                    "bucket": label,
+                    "moves": int(think_raw[k]["moves"]) if k in think_raw else 0,
+                    "blunder_rate": _pct(int(think_raw[k]["blunders"]), int(think_raw[k]["moves"])) if k in think_raw else None,
+                    "error_rate": _pct(int(think_raw[k]["errors"]), int(think_raw[k]["moves"])) if k in think_raw else None,
+                }
+                for k, label in THINK_BUCKETS
+            ]
+
+            # 5. Time-pressure summary (player) and most recent time-pressure blunders
+            db.execute(cur, f"""
+                SELECT COUNT(*) AS moves,
+                       COUNT(CASE WHEN m.classification = 'blunder' THEN 1 END) AS blunders,
+                       COUNT(CASE WHEN {clock_before} < %s THEN 1 END) AS pressure_moves,
+                       COUNT(CASE WHEN {clock_before} < %s AND m.classification = 'blunder' THEN 1 END) AS pressure_blunders,
+                       COUNT(DISTINCT CASE WHEN {clock_before} < %s AND m.classification = 'blunder'
+                                           THEN m.game_id END) AS pressure_blunder_games
+                FROM {from_sql}
+                WHERE {eval_where} AND m.is_player = TRUE AND m.clock_sec IS NOT NULL
+            """, [pressure_seconds, pressure_seconds, pressure_seconds] + list(params))
+            pr = cur.fetchone() or {}
+
+            db.execute(cur, f"""
+                SELECT g.game_id, g.played_at, g.time_class, g.time_control, g.result,
+                       g.opponent_rating, {move_num} AS move_num, m.ply, m.move_san,
+                       {rnd(clock_before)} AS clock_left, {rnd("m.time_spent_sec")} AS time_spent,
+                       {rnd("m.win_pct_drop")} AS win_pct_drop
+                FROM {from_sql}
+                WHERE {eval_where} AND m.is_player = TRUE AND m.clock_sec IS NOT NULL
+                  AND m.classification = 'blunder' AND {clock_before} < %s
+                ORDER BY g.played_at DESC, g.game_id DESC, m.ply DESC
+                LIMIT 15
+            """, list(params) + [pressure_seconds])
+            recent_pressure_blunders = [
+                {**r, "move_num": int(r["move_num"]), "clock_left": _num(r["clock_left"]),
+                 "time_spent": _num(r["time_spent"]), "win_pct_drop": _num(r["win_pct_drop"])}
+                for r in cur.fetchall()
+            ]
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+    def weighted(classes):
+        rows = [r for r in by_classification if r["classification"] in classes and r["my_avg"] is not None]
+        n = sum(r["my_moves"] for r in rows)
+        return round(sum(r["my_avg"] * r["my_moves"] for r in rows) / n, 1) if n else None
+
+    all_my = [r for r in by_move if r["my_avg"] is not None]
+    n_all = sum(r["my_moves"] for r in all_my)
+    moves = int(pr.get("moves") or 0)
+    blunders = int(pr.get("blunders") or 0)
+    p_moves = int(pr.get("pressure_moves") or 0)
+    p_blunders = int(pr.get("pressure_blunders") or 0)
+    return {
+        "pressure_seconds": pressure_seconds,
+        "summary": {
+            "avg_move_time": round(sum(r["my_avg"] * r["my_moves"] for r in all_my) / n_all, 1) if n_all else None,
+            "avg_blunder_time": weighted(("blunder",)),
+            "avg_good_move_time": weighted(NON_ERROR_CLASSES),
+            "pressure_move_pct": _pct(p_moves, moves),
+            "pressure_blunders": p_blunders,
+            "pressure_blunder_share": _pct(p_blunders, blunders),
+            "pressure_blunder_rate": _pct(p_blunders, p_moves),
+            "normal_blunder_rate": _pct(blunders - p_blunders, moves - p_moves),
+            "pressure_blunder_games": int(pr.get("pressure_blunder_games") or 0),
+        },
+        "by_move_number": by_move,
+        "by_classification": by_classification,
+        "by_clock_left": by_clock,
+        "by_think_time": by_think_time,
+        "recent_pressure_blunders": recent_pressure_blunders,
+    }
+
+
+def _num(v) -> Optional[float]:
+    return None if v is None else float(v)
 
 
 @app.get("/api/games")
@@ -2291,7 +2515,7 @@ def get_game_detail(game_id: str):
             mover_prev,
         ):
             mv["is_brilliant_sacrifice"] = True
-            if mv.get("classification") not in ("blunder", "mistake", "inaccuracy"):
+            if mv.get("classification") not in ("blunder", "mistake", "inaccuracy", "miss"):
                 mv["classification"] = "brilliant"
         else:
             mv["is_brilliant_sacrifice"] = False
