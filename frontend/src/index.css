@@ -1,1 +1,4 @@
 @import "tailwindcss";
+
+/* Phones in landscape: wide enough for "md" layouts but very short. Use as `short:...`. */
+@custom-variant short (@media (orientation: landscape) and (max-height: 500px));

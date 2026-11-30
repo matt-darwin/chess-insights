@@ -294,6 +294,21 @@ _S2_GAME_EXTRA_COLS = [
 ]
 
 
+# clock_sec: clock remaining after the move ([%clk]); alt_eval_cp: second-best engine line
+# for the position before the move (player's POV), used by the "great" move rule.
+_PG_MOVE_EXTRA_COLS = [
+    ("is_player", "BOOLEAN DEFAULT TRUE"),
+    ("clock_sec", "REAL"),
+    ("alt_eval_cp", "INTEGER"),
+]
+
+_S2_MOVE_EXTRA_COLS = [
+    ("is_player", "BOOLEAN DEFAULT TRUE"),
+    ("clock_sec", "FLOAT"),
+    ("alt_eval_cp", "INT"),
+]
+
+
 def ensure_schema(conn: Any, backend: BackendType | None = None) -> None:
     """Ensure core tables and any evolved columns exist for Postgres or SingleStore."""
     active = backend or get_backend()
@@ -349,6 +364,8 @@ def ensure_schema(conn: Any, backend: BackendType | None = None) -> None:
                     classification VARCHAR(16),
                     time_spent_sec FLOAT,
                     is_player BOOLEAN DEFAULT TRUE,
+                    clock_sec FLOAT,
+                    alt_eval_cp INT,
                     PRIMARY KEY (game_id, ply),
                     SHARD KEY (game_id),
                     SORT KEY (game_id, ply)
@@ -373,8 +390,9 @@ def ensure_schema(conn: Any, backend: BackendType | None = None) -> None:
             for col_name, col_type in _S2_GAME_EXTRA_COLS:
                 if ("games", col_name.lower()) not in existing:
                     cur.execute(f"ALTER TABLE games ADD COLUMN {col_name} {col_type}")
-            if ("moves", "is_player") not in existing:
-                cur.execute("ALTER TABLE moves ADD COLUMN is_player BOOLEAN DEFAULT TRUE")
+            for col_name, col_type in _S2_MOVE_EXTRA_COLS:
+                if ("moves", col_name.lower()) not in existing:
+                    cur.execute(f"ALTER TABLE moves ADD COLUMN {col_name} {col_type}")
         else:
             cur.execute(
                 """
@@ -423,13 +441,16 @@ def ensure_schema(conn: Any, backend: BackendType | None = None) -> None:
                     classification VARCHAR(16),
                     time_spent_sec REAL,
                     is_player BOOLEAN DEFAULT TRUE,
+                    clock_sec REAL,
+                    alt_eval_cp INTEGER,
                     PRIMARY KEY (game_id, ply)
                 )
                 """
             )
             for col_name, col_type in _PG_GAME_EXTRA_COLS:
                 cur.execute(f"ALTER TABLE games ADD COLUMN IF NOT EXISTS {col_name} {col_type};")
-            cur.execute("ALTER TABLE moves ADD COLUMN IF NOT EXISTS is_player BOOLEAN DEFAULT TRUE;")
+            for col_name, col_type in _PG_MOVE_EXTRA_COLS:
+                cur.execute(f"ALTER TABLE moves ADD COLUMN IF NOT EXISTS {col_name} {col_type};")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_games_played_at ON games(played_at);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_games_opening ON games(player_color, eco_code);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_games_hour ON games(hour_of_day);")

@@ -17,7 +17,8 @@ import chess.pgn
 import requests
 from dotenv import load_dotenv
 
-from backend import brilliance, db, jobs
+from backend import db, jobs, reclassify
+from backend.classification import classify_move, cp_to_win_pct
 
 load_dotenv()
 
@@ -78,11 +79,6 @@ def _init_worker(engine_path: str, hash_mb: int):
         "Hash": hash_mb,
     })
     atexit.register(_shutdown_worker_engine)
-
-
-def cp_to_win_pct(cp: int) -> float:
-    cp = max(-1000, min(1000, cp))
-    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * cp)) - 1.0)
 
 
 def win_drop_to_accuracy(win_drop: float) -> float:
@@ -195,66 +191,6 @@ def evaluate_true_sacrifice(
                 return True
 
     return False
-
-
-def classify_move(
-    win_drop: float,
-    prev_win_pct: float,
-    post_win_pct: float,
-    mat_before: int,
-    mat_after: int,
-    is_sacrifice: bool,
-    second_best_win_pct: float | None = None,
-    played_top_engine_move: bool = False,
-) -> str:
-    # Reference best-move win% before this ply
-    best_win_pct = prev_win_pct
-    alt_gap = (best_win_pct - second_best_win_pct) if second_best_win_pct is not None else 0.0
-
-    # 1. Brilliant (!!): Chess.com Classification V2
-    #    - Best or nearly best move (win_drop <= 2.0)
-    #    - Genuine piece or exchange sacrifice
-    #    - Not in a bad position after the move (post_win_pct >= 45%)
-    #    - Not already completely winning even without the sacrifice (second-best <= 86% or best <= 88%)
-    not_already_crushing = (
-        (second_best_win_pct is not None and second_best_win_pct <= 90.0)
-        or (second_best_win_pct is None and best_win_pct <= 92.0)
-    )
-    if (
-        is_sacrifice
-        and win_drop <= 4.5
-        and post_win_pct >= 42.0
-        and not_already_crushing
-    ):
-        return "brilliant"
-
-    # 2. Great Move (!): Chess.com Classification V2 ("only good move" or critical outcome swing)
-    #    - Best or nearly best move (played_top_engine_move or win_drop <= 1.5)
-    #    - Next-best alternative loses >= 12% win probability (only good move in the position),
-    #      OR crosses a critical game-state boundary (losing -> equal >=45%, or equal -> winning >=65%)
-    #      with at least a 9% gap over the 2nd-best move, and wasn't already trivially winning (>85%).
-    if (played_top_engine_move or win_drop <= 1.5) and second_best_win_pct is not None:
-        is_only_good_move = alt_gap >= 12.0 and post_win_pct >= 40.0 and second_best_win_pct <= 82.0
-        crossed_critical_threshold = (
-            alt_gap >= 9.0
-            and (
-                (second_best_win_pct < 45.0 <= post_win_pct)
-                or (second_best_win_pct < 65.0 <= post_win_pct)
-            )
-        )
-        if is_only_good_move or crossed_critical_threshold:
-            return "great"
-
-    # 3. Standard Chess.com Expected Points thresholds
-    if win_drop <= 2.0:
-        return "best"
-    if win_drop <= 5.0:
-        return "good"
-    if win_drop <= 10.0:
-        return "inaccuracy"
-    if win_drop <= 20.0:
-        return "mistake"
-    return "blunder"
 
 
 def determine_game_flow(result: str, eval_series: list[int]) -> str:
@@ -471,7 +407,7 @@ def analyze_single_game_task(task: tuple) -> dict | None:
 
         eval_series.append(20)
         move_records.append(
-            (game_id, ply, san, "opening", 20, 0.0, "best", time_spent, is_player_turn)
+            (game_id, ply, san, "opening", 20, 0.0, "best", time_spent, is_player_turn, clk, None)
         )
 
     def _analyse_multipv(b: chess.Board, is_new_game: bool = False):
@@ -495,15 +431,19 @@ def analyze_single_game_task(task: tuple) -> dict | None:
         init_infos = _analyse_multipv(board, is_new_game=True)
         prev_win_pct = cp_to_win_pct(init_infos[0]["score"].pov(pov).score(mate_score=1000))
         prev_pv1_move = init_infos[0].get("pv", [None])[0]
-        prev_pv2_win_pct = (
-            cp_to_win_pct(init_infos[1]["score"].pov(pov).score(mate_score=1000))
+        prev_pv2_cp = (
+            init_infos[1]["score"].pov(pov).score(mate_score=1000)
             if len(init_infos) > 1 and "score" in init_infos[1]
             else None
         )
+        prev_pv2_win_pct = cp_to_win_pct(prev_pv2_cp) if prev_pv2_cp is not None else None
     else:
         prev_win_pct = 50.0
         prev_pv1_move = None
+        prev_pv2_cp = None
         prev_pv2_win_pct = None
+    # Win% the previous move gave away (from its mover's view), for "miss" detection.
+    last_move_drop = 0.0
 
     player_move_accuracies = []
     opp_move_accuracies = []
@@ -573,7 +513,9 @@ def analyze_single_game_task(task: tuple) -> dict | None:
                 is_sacrifice,
                 second_best_win_pct=prev_pv2_win_pct,
                 played_top_engine_move=played_top_move,
+                opponent_prev_drop=last_move_drop,
             )
+            last_move_drop = win_drop
             player_move_evals.append({
                 "classification": classification,
                 "prev_win_pct": prev_win_pct,
@@ -582,7 +524,8 @@ def analyze_single_game_task(task: tuple) -> dict | None:
             player_move_accuracies.append(win_drop_to_accuracy(win_drop))
             player_caps_accuracies.append(win_drop_to_caps2_accuracy(win_drop))
             move_records.append(
-                (game_id, ply, san, phase, score, win_drop, classification, time_spent, True)
+                (game_id, ply, san, phase, score, win_drop, classification, time_spent, True,
+                 clk, prev_pv2_cp)
             )
         else:
             prev_opp_win_pct = 100.0 - prev_win_pct
@@ -598,7 +541,9 @@ def analyze_single_game_task(task: tuple) -> dict | None:
                 is_sacrifice,
                 second_best_win_pct=opp_pv2_win_pct,
                 played_top_engine_move=played_top_move,
+                opponent_prev_drop=last_move_drop,
             )
+            last_move_drop = opp_win_drop
             opp_move_evals.append({
                 "classification": opp_class,
                 "prev_opp_win_pct": prev_opp_win_pct,
@@ -607,16 +552,18 @@ def analyze_single_game_task(task: tuple) -> dict | None:
             opp_move_accuracies.append(win_drop_to_accuracy(opp_win_drop))
             opp_caps_accuracies.append(win_drop_to_caps2_accuracy(opp_win_drop))
             move_records.append(
-                (game_id, ply, san, phase, score, opp_win_drop, opp_class, time_spent, False)
+                (game_id, ply, san, phase, score, opp_win_drop, opp_class, time_spent, False,
+                 clk, prev_pv2_cp)
             )
 
         prev_win_pct = curr_win_pct
         prev_pv1_move = info.get("pv", [None])[0]
-        prev_pv2_win_pct = (
-            cp_to_win_pct(infos[1]["score"].pov(pov).score(mate_score=1000))
+        prev_pv2_cp = (
+            infos[1]["score"].pov(pov).score(mate_score=1000)
             if len(infos) > 1 and "score" in infos[1]
             else None
         )
+        prev_pv2_win_pct = cp_to_win_pct(prev_pv2_cp) if prev_pv2_cp is not None else None
 
     computed_acc = (
         sum(player_move_accuracies) / len(player_move_accuracies)
@@ -813,25 +760,29 @@ def flush_results_batch(conn, results_batch: list[dict]):
         """
         INSERT INTO moves (
             game_id, ply, move_san, phase, eval_cp,
-            win_pct_drop, classification, time_spent_sec, is_player
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            win_pct_drop, classification, time_spent_sec, is_player, clock_sec, alt_eval_cp
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE
             is_player = VALUES(is_player),
             eval_cp = VALUES(eval_cp),
             win_pct_drop = VALUES(win_pct_drop),
-            classification = VALUES(classification)
+            classification = VALUES(classification),
+            clock_sec = VALUES(clock_sec),
+            alt_eval_cp = VALUES(alt_eval_cp)
         """
         if DB_BACKEND == "singlestore"
         else """
         INSERT INTO moves (
             game_id, ply, move_san, phase, eval_cp,
-            win_pct_drop, classification, time_spent_sec, is_player
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            win_pct_drop, classification, time_spent_sec, is_player, clock_sec, alt_eval_cp
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (game_id, ply) DO UPDATE SET
             is_player = EXCLUDED.is_player,
             eval_cp = EXCLUDED.eval_cp,
             win_pct_drop = EXCLUDED.win_pct_drop,
-            classification = EXCLUDED.classification
+            classification = EXCLUDED.classification,
+            clock_sec = EXCLUDED.clock_sec,
+            alt_eval_cp = EXCLUDED.alt_eval_cp
         """
     )
 
@@ -859,7 +810,8 @@ def flush_results_batch(conn, results_batch: list[dict]):
     conn.commit()
 
 
-def analyze_unanalyzed_games(conn, engine_path: str, limit: int = 25000, progress=None):
+def analyze_unanalyzed_games(conn, engine_path: str, limit: int = 25000, progress=None,
+                             reanalyze_all: bool | None = None):
     """Run Stockfish over unanalyzed games. Returns the number of games processed."""
     report = progress or (lambda _msg: None)
     if not os.path.exists(engine_path):
@@ -874,7 +826,7 @@ def analyze_unanalyzed_games(conn, engine_path: str, limit: int = 25000, progres
     min_plies_for_opp_eval = SKIP_OPENING_PLIES + 2
     where_cond = (
         "g.pgn_raw IS NOT NULL"
-        if REANALYZE_ALL
+        if (REANALYZE_ALL if reanalyze_all is None else reanalyze_all)
         else f"""g.pgn_raw IS NOT NULL
               AND (
                   g.analyzed = FALSE
@@ -1046,8 +998,13 @@ def execute_run(conn, run_id: str, task: str, mode: str | None) -> None:
             else:
                 summary += " (Stockfish skipped)"
         elif task == jobs.TASK_RECLASSIFY:
-            changed = brilliance.backfill_brilliant_classifications(conn, DB_BACKEND, progress=progress)
-            summary = f"Reclassification complete: {changed} moves changed"
+            stats = reclassify.reclassify_moves(conn, DB_BACKEND, progress=progress)
+            summary = reclassify.summarize(stats)
+        elif task == jobs.TASK_REANALYZE:
+            analyzed = analyze_unanalyzed_games(
+                conn, STOCKFISH_PATH, limit=ANALYSIS_BATCH_LIMIT, progress=progress, reanalyze_all=True
+            )
+            summary = f"Re-analyzed {analyzed} games with Stockfish"
         else:
             raise ValueError(f"Unknown task '{task}'")
     except Exception as exc:

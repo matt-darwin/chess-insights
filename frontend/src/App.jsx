@@ -31,8 +31,11 @@ import {
   ChevronDown,
   ChevronUp,
   Database,
+  SlidersHorizontal,
 } from "lucide-react";
 import GameModal from "./GameModal";
+import TimeInsights from "./TimeInsights";
+import useChartHeight from "./useChartHeight";
 
 const DATE_PRESETS = [
   { label: "7D", days: 7 },
@@ -179,6 +182,7 @@ const GAME_FLOW_META = {
 const MISTAKE_BADGES = {
   blunder: "bg-rose-500/20 text-rose-300 border-rose-500/40",
   mistake: "bg-orange-500/20 text-orange-300 border-orange-500/40",
+  miss: "bg-pink-500/20 text-pink-300 border-pink-500/40",
   inaccuracy: "bg-yellow-500/20 text-yellow-300 border-yellow-500/40",
 };
 
@@ -228,6 +232,9 @@ export default function App() {
   const [selectedGameId, setSelectedGameId] = useState(null);
   const [chartColors, setChartColors] = useState({});
   const [brilliantPage, setBrilliantPage] = useState(0);
+  // Below lg the secondary filter rows collapse behind a "Filters" button.
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const chartH = useChartHeight();
   const [colorSlices, setColorSlices] = useState({});
   const [loadingColorSlices, setLoadingColorSlices] = useState({});
 
@@ -509,13 +516,13 @@ export default function App() {
   const activeMoveQuality = moveQualitySide === "me" ? move_quality : opp_move_quality;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-6 font-sans">
-      <div className="max-w-7xl mx-auto space-y-6">
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-3 sm:p-6 short:p-2 font-sans">
+      <div className="max-w-7xl mx-auto space-y-6 short:space-y-3">
         {/* Header & Multi-Control Filter Bar */}
-        <header className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <header className="bg-slate-900 border border-slate-800 p-4 short:p-3 rounded-xl space-y-4 short:space-y-3">
+          <div className="flex flex-col md:flex-row md:items-center short:flex-row short:items-center justify-between gap-4 short:gap-2">
             <div>
-              <h1 className="text-2xl font-bold tracking-tight text-emerald-400">
+              <h1 className="text-2xl short:text-lg font-bold tracking-tight text-emerald-400">
                 Chess Insights
               </h1>
               <p className="text-xs text-slate-400">
@@ -566,13 +573,25 @@ export default function App() {
               )}
 
               <button
+                type="button"
+                onClick={() => setFiltersOpen((o) => !o)}
+                aria-expanded={filtersOpen}
+                className="lg:hidden flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-medium px-3 py-2 rounded-lg transition cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                Filters
+                {hasActiveFilters && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+                {filtersOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+
+              <button
                 onClick={() => {
                   fetchInsights();
                   fetchGames(pageOffset);
                   fetchRatingsSummary(drillTimeClass || "blitz");
                 }}
                 className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium px-3 py-2 rounded-lg transition cursor-pointer"
-                title="Refresh live progress from Postgres"
+                title="Reload data"
               >
                 <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
                 Refresh
@@ -580,6 +599,8 @@ export default function App() {
             </div>
           </div>
 
+          {/* Secondary filters: always shown on lg+, collapsible below */}
+          <div className={filtersOpen ? "space-y-4" : "hidden lg:block space-y-4"}>
           {/* Date Controls & Two-Level Opening Dropdowns Row */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800/80">
             <div className="flex flex-wrap items-center gap-2">
@@ -937,6 +958,7 @@ export default function App() {
               </div>
             )}
           </div>
+          </div>
         </header>
 
         {/* Current Ratings by Time Control Panel + Interactive Drill-Down */}
@@ -1211,7 +1233,7 @@ export default function App() {
 
                   {/* Drill-down Rating Line Chart */}
                   {drillData.length > 0 ? (
-                    <ResponsiveContainer width="100%" height={210}>
+                    <ResponsiveContainer width="100%" height={chartH(210)}>
                       <ComposedChart
                         data={drillData}
                         onClick={(e) => {
@@ -1281,7 +1303,7 @@ export default function App() {
                       </div>
 
           {/* Row 1: Accuracy & Closing Rating Trend + Move Quality by Phase */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 short:grid-cols-2 gap-6 short:gap-3">
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <div>
@@ -1332,7 +1354,7 @@ export default function App() {
                 </div>
               </div>
 
-              <ResponsiveContainer width="100%" height={280}>
+              <ResponsiveContainer width="100%" height={chartH(280)}>
                 <ComposedChart
                   data={getChartSlice("trends").trends || []}
                   onClick={(e) => {
@@ -1428,7 +1450,7 @@ export default function App() {
                 </div>
               </div>
 
-              <ResponsiveContainer width="100%" height={280}>
+              <ResponsiveContainer width="100%" height={chartH(280)}>
                 <BarChart
                   data={
                     moveQualitySide === "me"
@@ -1447,6 +1469,7 @@ export default function App() {
                   <Bar dataKey="best" stackId="a" name="Best" fill="#10b981" />
                   <Bar dataKey="good" stackId="a" name="Good" fill="#38bdf8" />
                   <Bar dataKey="inaccuracy" stackId="a" name="Inaccuracy" fill="#facc15" />
+                  <Bar dataKey="miss" stackId="a" name="Miss" fill="#ec4899" />
                   <Bar dataKey="mistake" stackId="a" name="Mistake" fill="#fb923c" />
                   <Bar dataKey="blunder" stackId="a" name="Blunder" fill="#ef4444" />
                 </BarChart>
@@ -1587,7 +1610,7 @@ export default function App() {
           })()}
 
           {/* Row 2: Why I Won, Win Outcomes, & Why I Lost */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-3 short:grid-cols-2 gap-6 short:gap-3">
             {(() => {
               const localWinCauses = getChartSlice("win_causes").win_causes || [];
               const localTotalWins = localWinCauses.reduce((acc, r) => acc + r.count, 0) || 1;
@@ -1791,7 +1814,7 @@ export default function App() {
                 No analyzed games available for game dynamics breakdown.
               </p>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 short:grid-cols-2 lg:grid-cols-3 gap-3">
                 {localFlows.map((gf) => {
                   const meta = GAME_FLOW_META[gf.flow] || {
                     label: gf.flow,
@@ -1836,7 +1859,7 @@ export default function App() {
           })()}
 
           {/* Row 3A: 10% Accuracy Bucket Charts */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 short:grid-cols-2 gap-6 short:gap-3">
             <ChartCard
               title="Games & Win Rate by My Accuracy (10% Buckets · Click to filter)"
               headerRight={
@@ -1847,7 +1870,7 @@ export default function App() {
                 />
               }
             >
-              <ResponsiveContainer width="100%" height={260}>
+              <ResponsiveContainer width="100%" height={chartH(260)}>
                 <ComposedChart
                   data={getChartSlice("my_acc_dist").my_acc_dist || []}
                   onClick={(e) => {
@@ -1906,7 +1929,7 @@ export default function App() {
                 />
               }
             >
-              <ResponsiveContainer width="100%" height={260}>
+              <ResponsiveContainer width="100%" height={chartH(260)}>
                 <ComposedChart
                   data={getChartSlice("opp_acc_dist").opp_acc_dist || []}
                   onClick={(e) => {
@@ -1957,7 +1980,7 @@ export default function App() {
           </div>
 
           {/* Row 3B: Accuracy Differential Distribution & Performance by Time of Day */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 short:grid-cols-2 gap-6 short:gap-3">
             <ChartCard
               title="Win Rate by Accuracy Differential (Me - Opponent)"
               headerRight={
@@ -1968,7 +1991,7 @@ export default function App() {
                 />
               }
             >
-              <ResponsiveContainer width="100%" height={260}>
+              <ResponsiveContainer width="100%" height={chartH(260)}>
                 <ComposedChart data={getChartSlice("acc_diff_dist").acc_diff_dist || []}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                   <XAxis dataKey="bucket" stroke="#94a3b8" fontSize={12} />
@@ -1992,7 +2015,7 @@ export default function App() {
                 />
               }
             >
-              <ResponsiveContainer width="100%" height={260}>
+              <ResponsiveContainer width="100%" height={chartH(260)}>
                 <ComposedChart data={getChartSlice("by_hour").by_hour || []}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                   <XAxis dataKey="hour" stroke="#94a3b8" fontSize={12} />
@@ -2009,7 +2032,7 @@ export default function App() {
           </div>
 
           {/* Row 3C: Game Length / Move Count Bucket Charts */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 short:grid-cols-2 gap-6 short:gap-3">
             <ChartCard
               title="Win % & Loss % by Game Length (Move Buckets · Click to filter)"
               headerRight={
@@ -2020,7 +2043,7 @@ export default function App() {
                 />
               }
             >
-              <ResponsiveContainer width="100%" height={260}>
+              <ResponsiveContainer width="100%" height={chartH(260)}>
                 <ComposedChart
                   data={getChartSlice("move_count_rate").move_count_dist || []}
                   onClick={(e) => {
@@ -2092,7 +2115,7 @@ export default function App() {
                 />
               }
             >
-              <ResponsiveContainer width="100%" height={260}>
+              <ResponsiveContainer width="100%" height={chartH(260)}>
                 <BarChart
                   data={getChartSlice("move_count_wdl").move_count_dist || []}
                   onClick={(e) => {
@@ -2122,7 +2145,7 @@ export default function App() {
           </div>
 
           {/* Row 3D: Game Ending Phase & Endgame Entry State */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 short:grid-cols-2 gap-6 short:gap-3">
             {(() => {
               const localEndPhase = getChartSlice("end_phase_dist").end_phase_dist || [];
               return (
@@ -2142,7 +2165,7 @@ export default function App() {
                 </p>
               ) : (
                 <div className="space-y-4">
-                  <ResponsiveContainer width="100%" height={200}>
+                  <ResponsiveContainer width="100%" height={chartH(200)}>
                     <BarChart
                       data={localEndPhase.map((r) => ({
                         ...r,
@@ -2241,7 +2264,7 @@ export default function App() {
                 </p>
               ) : (
                 <div className="space-y-4">
-                  <ResponsiveContainer width="100%" height={200}>
+                  <ResponsiveContainer width="100%" height={chartH(200)}>
                     <BarChart
                       data={localEgEntry.map((r) => ({
                         ...r,
@@ -2323,7 +2346,7 @@ export default function App() {
           </div>
 
           {/* Row 3E: Win/Loss Rate by Opponent Rating Bucket (in 100s) */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 short:grid-cols-2 gap-6 short:gap-3">
             {(() => {
               const localOppRatingRate = getChartSlice("opp_rating_rate").opp_rating_dist || [];
               return (
@@ -2342,7 +2365,7 @@ export default function App() {
                   No opponent rating data for this filter.
                 </p>
               ) : (
-                <ResponsiveContainer width="100%" height={260}>
+                <ResponsiveContainer width="100%" height={chartH(260)}>
                   <ComposedChart
                     data={localOppRatingRate}
                     onClick={(e) => {
@@ -2425,7 +2448,7 @@ export default function App() {
                   No opponent rating data for this filter.
                 </p>
               ) : (
-                <ResponsiveContainer width="100%" height={260}>
+                <ResponsiveContainer width="100%" height={chartH(260)}>
                   <BarChart
                     data={localOppRatingWdl}
                     onClick={(e) => {
@@ -2573,7 +2596,7 @@ export default function App() {
               </select>
             </div>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 short:grid-cols-3 gap-4 mb-4">
             <div className="bg-slate-800/60 border border-slate-800 rounded-xl p-3.5">
               <div className="text-xs text-slate-400 uppercase tracking-wider">Opening Move Accuracy</div>
               <div className="text-2xl font-bold text-sky-400 mt-1">
@@ -3030,6 +3053,9 @@ export default function App() {
             </div>
           )}
         </ChartCard>
+
+        {/* Time Management: move times, time per move quality, time-pressure blunders */}
+        <TimeInsights queryString={buildQueryParams().toString()} onOpenGame={setSelectedGameId} />
 
         {/* Row 6: Game Explorer & Drilldown Table */}
         <ChartCard title={`Games Explorer (${gamesList.total} matching games)`}>

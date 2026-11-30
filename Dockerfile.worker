@@ -8,7 +8,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY backend/__init__.py backend/brilliance.py backend/db.py backend/jobs.py ./backend/
+COPY backend/*.py ./backend/
 COPY ingest.py migrate_pg_to_singlestore.py ./
 
 CMD ["python", "-u", "ingest.py"]

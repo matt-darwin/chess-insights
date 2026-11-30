@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS moves (
     classification VARCHAR(16),
     time_spent_sec FLOAT,
     is_player BOOLEAN DEFAULT TRUE,
+    clock_sec FLOAT,          -- clock remaining after the move (from [%clk])
+    alt_eval_cp INT,          -- second-best engine line before the move (player POV)
     PRIMARY KEY (game_id, ply),
     SHARD KEY (game_id),
     SORT KEY (game_id, ply)

@@ -9,6 +9,7 @@ import {
   Sparkles,
   XCircle,
   Ban,
+  Cpu,
 } from "lucide-react";
 
 const TOKEN_KEY = "chessInsightsAdminToken";
@@ -22,7 +23,7 @@ const MODE_DESCRIPTIONS = {
     "Fetch this month's and last month's games without Stockfish. Ratings, openings and Chess.com accuracy appear straight away; engine stats follow on the next analyzing sync.",
 };
 
-const TASK_LABELS = { sync: "Sync", reclassify: "Reclassify brilliants" };
+const TASK_LABELS = { sync: "Sync", reclassify: "Reclassify moves", reanalyze: "Full re-analysis" };
 const MODE_LABELS = {
   latest: "Last two months",
   full: "Full history",
@@ -170,7 +171,7 @@ export default function DataPage() {
     Date.now() - new Date(active.requested_at) > 20000;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-6 font-sans">
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-3 sm:p-6 short:p-2 font-sans">
       <div className="max-w-4xl mx-auto space-y-6">
         <header className="flex items-center justify-between gap-4">
           <div>
@@ -260,7 +261,7 @@ export default function DataPage() {
           </div>
         )}
 
-        <div className="grid md:grid-cols-2 gap-6">
+        <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-6">
           <Card title="Sync games" icon={<Download className="w-4 h-4 text-emerald-400" />}>
             <div className="space-y-2" role="radiogroup" aria-label="Sync mode">
               {(status?.sync_modes || []).map((m) => (
@@ -300,12 +301,17 @@ export default function DataPage() {
             </button>
           </Card>
 
-          <Card title="Reclassify brilliant moves" icon={<Sparkles className="w-4 h-4 text-cyan-400" />}>
+          <Card title="Reclassify moves" icon={<Sparkles className="w-4 h-4 text-cyan-400" />}>
             <p className="text-xs text-slate-400">
-              Re-applies the current brilliant-sacrifice rules to every analyzed game, using the stored
-              Stockfish evaluations, so no engine re-run is needed. Run it after the classification
-              rules change. Moves are promoted to or demoted from <span className="text-cyan-300">!!</span>{" "}
-              as needed.
+              Re-applies the current rules for <span className="text-cyan-300">!! brilliant</span>,{" "}
+              <span className="text-blue-300">! great</span> and <span className="text-pink-300">✕ miss</span> moves
+              to every analyzed game using the stored Stockfish evaluations. No engine re-run is needed, and it takes
+              about 2 minutes. It also fills in clock times used by the time-pressure charts. Other classifications are
+              left as they are.
+            </p>
+            <p className="text-[11px] text-slate-500">
+              Great moves need the engine's second-best line. Games analyzed before it was stored keep their current
+              great marks until a full re-analysis.
             </p>
             <button
               onClick={() => startRun("reclassify")}
@@ -314,6 +320,29 @@ export default function DataPage() {
             >
               <Sparkles className="w-4 h-4" />
               Reclassify
+            </button>
+          </Card>
+
+          <Card title="Full re-analysis" icon={<Cpu className="w-4 h-4 text-amber-400" />}>
+            <p className="text-xs text-slate-400">
+              Re-runs Stockfish on every game, recomputing all evaluations, accuracies and classifications with the
+              current rules, and stores the second-best line so great moves can be detected everywhere.
+            </p>
+            <p className="text-[11px] text-amber-300/80">
+              Slow: roughly 30–60 minutes for 20k games. Classifications from older analyses (which used different
+              thresholds) will change, so historical stats shift slightly.
+            </p>
+            <button
+              onClick={() => {
+                if (window.confirm("Re-run Stockfish on every game? This takes 30–60 minutes and recomputes all classifications.")) {
+                  startRun("reanalyze");
+                }
+              }}
+              disabled={busy || !status}
+              className="w-full flex items-center justify-center gap-2 bg-amber-700 hover:bg-amber-600 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-sm font-medium px-4 py-2 rounded-lg transition cursor-pointer"
+            >
+              <Cpu className="w-4 h-4" />
+              Re-analyze all games
             </button>
           </Card>
         </div>
