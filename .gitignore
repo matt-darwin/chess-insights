@@ -52,3 +52,14 @@ pgdata/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Terraform (state and tfvars contain DB DSNs / generated passwords)
+terraform/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+
+# Google OAuth client secrets (IAP custom OAuth client)
+client_secret*.json

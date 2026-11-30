@@ -1,0 +1,8 @@
+# Override for running the app stack locally against an external database
+# (e.g. SingleStore Free Shared Tier or Neon): no local database container is started.
+# Usage (COMPOSE_FILE is set in .env.cloud):
+#   docker compose --env-file .env.cloud up -d --build
+
+services:
+  postgres:
+    profiles: ["postgres"]

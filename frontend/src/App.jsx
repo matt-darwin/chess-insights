@@ -30,6 +30,7 @@ import {
   CalendarDays,
   ChevronDown,
   ChevronUp,
+  Database,
 } from "lucide-react";
 import GameModal from "./GameModal";
 
@@ -226,6 +227,7 @@ export default function App() {
   const [pageOffset, setPageOffset] = useState(0);
   const [selectedGameId, setSelectedGameId] = useState(null);
   const [chartColors, setChartColors] = useState({});
+  const [brilliantPage, setBrilliantPage] = useState(0);
   const [colorSlices, setColorSlices] = useState({});
   const [loadingColorSlices, setLoadingColorSlices] = useState({});
 
@@ -248,6 +250,9 @@ export default function App() {
 
   const setChartColor = (chartKey, val) => {
     setChartColors((prev) => ({ ...prev, [chartKey]: val }));
+    if (chartKey === "brilliant_sacrifices") {
+      setBrilliantPage(0);
+    }
     if (val === "white" || val === "black") {
       ensureColorSlice(val);
     }
@@ -333,10 +338,14 @@ export default function App() {
       const res = await fetch(
         `/api/insights?${buildQueryParams({ trend_granularity: trendMode })}`
       );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
       const json = await res.json();
       setData(json);
     } catch (err) {
       console.error("Failed to fetch insights:", err);
+      setData((prev) => prev || { summary: {} });
     } finally {
       setLoading(false);
     }
@@ -376,6 +385,7 @@ export default function App() {
     setChartColors({});
     setColorSlices({});
     setLoadingColorSlices({});
+    setBrilliantPage(0);
     fetchInsights();
   }, [filters, trendMode]);
 
@@ -535,6 +545,15 @@ export default function App() {
                 <option value="white">White Only</option>
                 <option value="black">Black Only</option>
               </select>
+
+              <a
+                href="#/data"
+                title="Sync games & maintenance"
+                className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-medium px-3 py-2 rounded-lg transition"
+              >
+                <Database className="w-3.5 h-3.5" />
+                Data
+              </a>
 
               {hasActiveFilters && (
                 <button
@@ -1438,9 +1457,14 @@ export default function App() {
           {/* Brilliant Sacrifices Tracker */}
           {(() => {
             const sacList = getChartSlice("brilliant_sacrifices").brilliant_sacrifices || [];
+            const pageSize = 10;
+            const totalPages = Math.max(1, Math.ceil(sacList.length / pageSize));
+            const safePage = Math.min(brilliantPage, totalPages - 1);
+            const pagedSacs = sacList.slice(safePage * pageSize, (safePage + 1) * pageSize);
+
             return (
           <ChartCard
-            title={`Brilliant Sacrifices (${sacList.length} found · Click any move to replay)`}
+            title={`Brilliant Sacrifices (${sacList.length} found · Click any row to replay)`}
             headerRight={
               <ChartColorToggle
                 value={chartColors.brilliant_sacrifices || "all"}
@@ -1454,47 +1478,108 @@ export default function App() {
                 No brilliant sacrifice moves detected for this filter selection yet.
               </p>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                {sacList.slice(0, 9).map((sac, i) => (
-                  <div
-                    key={`${sac.game_id}-${sac.ply}-${i}`}
-                    onClick={() => setSelectedGameId(sac.game_id)}
-                    className="p-3 rounded-xl bg-slate-800/60 hover:bg-slate-800 border border-cyan-500/30 hover:border-cyan-400/60 transition cursor-pointer flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-cyan-500/20 text-cyan-300 border border-cyan-400/40">
-                          !! {sac.move_num}.{sac.player_color === "black" ? ".." : ""} {sac.move_san}
-                        </span>
-                        <span className="text-[11px] capitalize text-slate-400">
-                          {sac.phase}
-                        </span>
-                        <span
-                          className={`text-[10px] uppercase font-semibold ${
-                            sac.result === "win"
-                              ? "text-emerald-400"
-                              : sac.result === "loss"
-                              ? "text-rose-400"
-                              : "text-slate-400"
-                          }`}
+              <div className="space-y-3">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="text-[11px] uppercase text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="py-2 px-2">Move</th>
+                        <th className="py-2 px-2">Phase</th>
+                        <th className="py-2 px-2">Opening</th>
+                        <th className="py-2 px-2">Opponent</th>
+                        <th className="py-2 px-2">Time</th>
+                        <th className="py-2 px-2 text-right">Win % Drop</th>
+                        <th className="py-2 px-2">Result</th>
+                        <th className="py-2 px-2 text-right">Date</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {pagedSacs.map((sac, i) => (
+                        <tr
+                          key={`${sac.game_id}-${sac.ply}-${safePage}-${i}`}
+                          onClick={() => setSelectedGameId(sac.game_id)}
+                          className="hover:bg-slate-800/70 transition cursor-pointer"
                         >
-                          {sac.result}
-                        </span>
-                      </div>
-                      <div className="text-xs text-slate-300 truncate mt-1">
-                        {sac.opening_name || "Unknown Opening"}
-                      </div>
-                    </div>
-                    <div className="text-right font-mono text-xs shrink-0">
-                      <div className="text-cyan-300 font-semibold">
-                        -{sac.win_pct_drop}% drop
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        {new Date(sac.played_at).toLocaleDateString()}
-                      </div>
+                          <td className="py-2.5 px-2 whitespace-nowrap">
+                            <span className="px-2 py-0.5 text-[11px] font-mono font-bold rounded bg-cyan-500/20 text-cyan-300 border border-cyan-400/40">
+                              !! {sac.move_num}.{sac.player_color === "black" ? ".." : ""} {sac.move_san}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-2 capitalize text-slate-300 whitespace-nowrap">
+                            {sac.phase}
+                          </td>
+                          <td className="py-2.5 px-2 text-slate-200 max-w-[260px] truncate" title={sac.opening_name || ""}>
+                            {sac.opening_name || "Unknown Opening"}
+                          </td>
+                          <td className="py-2.5 px-2 text-slate-300 whitespace-nowrap">
+                            {sac.opponent_username ? (
+                              <span>
+                                {sac.opponent_username}{" "}
+                                {sac.opponent_rating ? (
+                                  <span className="text-slate-500 font-mono">({sac.opponent_rating})</span>
+                                ) : null}
+                              </span>
+                            ) : (
+                              <span className="text-slate-500 capitalize">{sac.player_color}</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-2 uppercase text-slate-400 font-mono text-[11px] whitespace-nowrap">
+                            {sac.time_class || "—"}
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono text-cyan-300 font-semibold whitespace-nowrap">
+                            -{sac.win_pct_drop}%
+                          </td>
+                          <td className="py-2.5 px-2 whitespace-nowrap">
+                            <span
+                              className={`uppercase font-semibold text-[11px] ${
+                                sac.result === "win"
+                                  ? "text-emerald-400"
+                                  : sac.result === "loss"
+                                  ? "text-rose-400"
+                                  : "text-slate-400"
+                              }`}
+                            >
+                              {sac.result}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono text-slate-400 whitespace-nowrap">
+                            {new Date(sac.played_at).toLocaleDateString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {sacList.length > pageSize && (
+                  <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-xs text-slate-400">
+                    <span>
+                      Showing {safePage * pageSize + 1}–{Math.min((safePage + 1) * pageSize, sacList.length)} of{" "}
+                      {sacList.length} brilliant sacrifices
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={safePage === 0}
+                        onClick={() => setBrilliantPage((p) => Math.max(0, p - 1))}
+                        className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition"
+                      >
+                        Previous
+                      </button>
+                      <span className="font-mono text-slate-300">
+                        Page {safePage + 1} of {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages - 1}
+                        onClick={() => setBrilliantPage((p) => Math.min(totalPages - 1, p + 1))}
+                        className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition"
+                      >
+                        Next
+                      </button>
                     </div>
                   </div>
-                ))}
+                )}
               </div>
             )}
           </ChartCard>

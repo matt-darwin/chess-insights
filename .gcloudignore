@@ -1,0 +1,12 @@
+# Files excluded from `gcloud builds submit` source uploads (deploy.sh).
+# Everything in .gitignore is excluded too (secrets: .env.*, *.tfvars, Terraform state,
+# client_secret*.json), plus the entries below.
+#!include:.gitignore
+.git/
+.gcloudignore
+.env
+.env.*
+!.env.example
+terraform/
+frontend/node_modules/
+frontend/dist/

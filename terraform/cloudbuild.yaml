@@ -1,0 +1,31 @@
+steps:
+  # Dashboard + API in one image (served by one IAP-protected Cloud Run service)
+  - id: build-app
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGISTRY}/app:${_TAG}
+      - -f
+      - Dockerfile.app
+      - .
+    waitFor: ["-"]
+
+  - id: build-worker
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGISTRY}/worker:${_TAG}
+      - -f
+      - Dockerfile.worker
+      - .
+    waitFor: ["-"]
+
+images:
+  - ${_REGISTRY}/app:${_TAG}
+  - ${_REGISTRY}/worker:${_TAG}
+
+# Required when building as a user-specified service account (deploy.sh --service-account).
+options:
+  logging: CLOUD_LOGGING_ONLY

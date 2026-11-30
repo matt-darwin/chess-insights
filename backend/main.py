@@ -1,20 +1,32 @@
-import io
+import hmac
 import math
 import os
+import re
+import threading
 from typing import Optional
 import chess
 import chess.pgn
-import psycopg
-from psycopg.rows import dict_row
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 
+try:
+    from . import auth, brilliance, db, jobs
+    from .brilliance import compute_pgn_sacrifice_plies, is_brilliant_sacrifice_move
+except ImportError:
+    import auth
+    import brilliance
+    import db
+    import jobs
+    from brilliance import compute_pgn_sacrifice_plies, is_brilliant_sacrifice_move
+
 load_dotenv()
 
-DB_DSN = os.getenv(
-    "DB_DSN", "postgresql://chess_user:chess_password@localhost:5432/chess_insights"
-)
+DB_BACKEND = db.get_backend()
+DB_DSN = db.get_dsn(backend=DB_BACKEND)
 
 app = FastAPI(title="Chess Insights API")
 
@@ -26,7 +38,16 @@ app.add_middleware(
 )
 
 
-import re
+@app.middleware("http")
+async def iap_auth(request: Request, call_next):
+    """With AUTH_MODE=iap, every request must carry a valid IAP identity (see auth.py)."""
+    request.state.user_email = None
+    if auth.iap_enabled() and request.url.path not in auth.PUBLIC_PATHS:
+        try:
+            request.state.user_email = auth.verify_iap_jwt(request.headers.get(auth.IAP_JWT_HEADER))
+        except auth.AuthError as exc:
+            return JSONResponse(status_code=401, content={"detail": str(exc)})
+    return await call_next(request)
 
 KNOWN_OPENING_FAMILIES = [
     ("Caro Kann", "Caro-Kann"),
@@ -129,28 +150,93 @@ OPP_LICHESS_EXPR = "COALESCE(g.opp_computed_accuracy, g.opp_api_accuracy)"
 PLAYER_CHESSCOM_EXPR = """COALESCE(
     g.api_accuracy,
     g.caps_accuracy,
-    (
-        SELECT AVG(GREATEST(0.0, LEAST(100.0, 101.5 * EXP(-0.068 * GREATEST(0.0, COALESCE(m.win_pct_drop, 0.0))) - 1.5)))
-        FROM moves m
-        WHERE m.game_id = g.game_id AND m.is_player = TRUE AND m.ply > 8
-    ),
+    gms.player_caps_acc,
     g.computed_accuracy
 )"""
 
 OPP_CHESSCOM_EXPR = """COALESCE(
     g.opp_api_accuracy,
     g.opp_caps_accuracy,
-    (
-        SELECT AVG(GREATEST(0.0, LEAST(100.0, 101.5 * EXP(-0.068 * GREATEST(0.0, COALESCE(m.win_pct_drop, 0.0))) - 1.5)))
-        FROM moves m
-        WHERE m.game_id = g.game_id AND m.is_player = FALSE AND m.ply > 8
-    ),
+    gms.opp_caps_acc,
     g.opp_computed_accuracy
 )"""
 
 PLAYER_ACC_EXPR = PLAYER_CHESSCOM_EXPR
 OPP_ACC_EXPR = OPP_CHESSCOM_EXPR
 ACC_DIFF_EXPR = f"({PLAYER_ACC_EXPR} - {OPP_ACC_EXPR})"
+
+
+def build_game_move_stats_sql(game_id_filter: str = "") -> str:
+    """
+    Pre-aggregate move-level signals per game_id in a single pass.
+    Avoids correlated subqueries with LIMIT 1 or nested LAG() so queries
+    execute cleanly and co-located on both PostgreSQL and SingleStore.
+    """
+    where_mv = f"WHERE mv.game_id = {game_id_filter}" if game_id_filter else ""
+    return f"""
+    SELECT
+        m.game_id,
+        MAX(m.ply) AS max_ply,
+        COUNT(*) AS move_count,
+        MAX(CASE WHEN m.is_player = FALSE THEN 1 ELSE 0 END) AS has_opp_moves,
+        AVG(CASE WHEN m.is_player = TRUE AND m.ply > 8 THEN GREATEST(0.0, LEAST(100.0, 101.5 * EXP(-0.068 * GREATEST(0.0, COALESCE(m.win_pct_drop, 0.0))) - 1.5)) END) AS player_caps_acc,
+        AVG(CASE WHEN m.is_player = FALSE AND m.ply > 8 THEN GREATEST(0.0, LEAST(100.0, 101.5 * EXP(-0.068 * GREATEST(0.0, COALESCE(m.win_pct_drop, 0.0))) - 1.5)) END) AS opp_caps_acc,
+        MAX(CASE WHEN m.is_player = TRUE AND m.win_pct_drop > 25.0 AND m.eval_cp > -350 THEN 1 ELSE 0 END) AS has_player_blunder,
+        MAX(CASE WHEN m.is_player = TRUE AND m.win_pct_drop > 12.0 AND m.eval_cp > -350 THEN 1 ELSE 0 END) AS has_player_mistake,
+        MAX(CASE WHEN m.is_player = FALSE AND m.win_pct_drop > 25.0 AND m.eval_cp < 350 THEN 1 ELSE 0 END) AS has_opp_blunder,
+        MAX(CASE WHEN m.is_player = FALSE AND m.win_pct_drop > 12.0 AND m.eval_cp < 350 THEN 1 ELSE 0 END) AS has_opp_mistake,
+        MAX(CASE WHEN m.is_player = TRUE AND m.prev_player_eval < 300 AND (m.eval_cp - m.prev_player_eval) >= 220 THEN 1 ELSE 0 END) AS has_legacy_opp_blunder,
+        MAX(CASE WHEN m.is_player = TRUE AND m.prev_player_eval < 300 AND (m.eval_cp - m.prev_player_eval) >= 110 THEN 1 ELSE 0 END) AS has_legacy_opp_mistake,
+        MIN(m.eval_cp) AS min_eval_cp,
+        MAX(m.eval_cp) AS max_eval_cp,
+        MAX(CASE WHEN m.first_lead_ply IS NOT NULL AND m.ply > m.first_lead_ply AND m.eval_cp < 40 THEN 1 ELSE 0 END) AS has_post_lead_dip,
+        MAX(m.first_dev_ply) AS first_dev_ply,
+        MAX(CASE WHEN m.ply = m.first_dev_ply THEN CASE WHEN m.is_player = TRUE THEN 1 ELSE 0 END END) AS first_dev_is_player,
+        SUM(CASE WHEN m.is_player = TRUE AND m.ply <= (
+            CASE
+                WHEN m.first_dev_ply IS NOT NULL THEN GREATEST(0, m.first_dev_ply - 1)
+                ELSE LEAST(COALESCE(m.max_ply, 0), 12)
+            END
+        ) THEN 1 ELSE 0 END) AS my_book_moves,
+        MAX(CASE WHEN m.ply = m.max_ply THEN m.phase END) AS end_phase,
+        MAX(CASE WHEN m.phase = 'endgame' THEN 1 ELSE 0 END) AS has_endgame,
+        MAX(CASE WHEN m.ply = m.first_endgame_ply THEN m.eval_cp END) AS endgame_entry_eval
+    FROM (
+        SELECT
+            mv.game_id,
+            mv.ply,
+            mv.phase,
+            mv.eval_cp,
+            mv.win_pct_drop,
+            mv.is_player,
+            -- Equivalent to LAG(eval_cp, 1, 20): SingleStore's LAG has no default argument.
+            -- (COALESCE would also replace NULL evals from skipped opening plies.)
+            CASE
+                WHEN ROW_NUMBER() OVER (
+                    PARTITION BY mv.game_id
+                    ORDER BY CASE WHEN mv.is_player = TRUE THEN 0 ELSE 1 END, mv.ply
+                ) = 1 THEN 20
+                ELSE LAG(mv.eval_cp, 1) OVER (
+                    PARTITION BY mv.game_id
+                    ORDER BY CASE WHEN mv.is_player = TRUE THEN 0 ELSE 1 END, mv.ply
+                )
+            END AS prev_player_eval,
+            MIN(CASE
+                WHEN mv.classification IN ('inaccuracy', 'mistake', 'blunder')
+                  OR COALESCE(mv.win_pct_drop, 0) > 3.5
+                THEN mv.ply
+            END) OVER (PARTITION BY mv.game_id) AS first_dev_ply,
+            MAX(mv.ply) OVER (PARTITION BY mv.game_id) AS max_ply,
+            MIN(CASE WHEN mv.eval_cp >= 160 THEN mv.ply END) OVER (PARTITION BY mv.game_id) AS first_lead_ply,
+            MIN(CASE WHEN mv.phase = 'endgame' THEN mv.ply END) OVER (PARTITION BY mv.game_id) AS first_endgame_ply
+        FROM moves mv
+        {where_mv}
+    ) m
+    GROUP BY m.game_id
+    """
+
+
+GAME_MOVE_STATS_SQL = build_game_move_stats_sql()
 
 
 def resolve_acc_exprs(accuracy_scale: Optional[str] = "chesscom") -> tuple[str, str, str]:
@@ -162,26 +248,15 @@ def resolve_acc_exprs(accuracy_scale: Optional[str] = "chesscom") -> tuple[str, 
         o_expr = OPP_CHESSCOM_EXPR
     return p_expr, o_expr, f"({p_expr} - {o_expr})"
 
+
 # Dynamic SQL expression for loss cause (turning-point aware: ignores garbage-time errors when already dead lost)
 LOSS_CAUSE_EXPR = """
 COALESCE(
     g.loss_cause,
     CASE
         WHEN g.result != 'loss' THEN NULL
-        WHEN EXISTS (
-            SELECT 1 FROM moves m
-            WHERE m.game_id = g.game_id
-              AND m.is_player = TRUE
-              AND m.win_pct_drop > 25.0
-              AND m.eval_cp > -350
-        ) THEN 'blunder'
-        WHEN EXISTS (
-            SELECT 1 FROM moves m
-            WHERE m.game_id = g.game_id
-              AND m.is_player = TRUE
-              AND m.win_pct_drop > 12.0
-              AND m.eval_cp > -350
-        ) THEN 'mistake'
+        WHEN COALESCE(gms.has_player_blunder, 0) = 1 THEN 'blunder'
+        WHEN COALESCE(gms.has_player_mistake, 0) = 1 THEN 'mistake'
         WHEN g.termination = 'timeout' THEN 'timeout_clean'
         WHEN g.analyzed = TRUE THEN 'outplayed'
         ELSE 'unanalyzed'
@@ -190,157 +265,62 @@ COALESCE(
 """
 
 # Dynamic SQL expression for win cause (works both when opponent moves are stored AND on legacy player-only move rows via eval_cp jumps)
-WIN_CAUSE_EXPR = """
+WIN_CAUSE_EXPR = f"""
 COALESCE(
     g.win_cause,
     CASE
         WHEN g.result != 'win' THEN NULL
-        WHEN EXISTS (
-            SELECT 1 FROM moves m
-            WHERE m.game_id = g.game_id
-              AND m.is_player = FALSE
-              AND m.win_pct_drop > 25.0
-              AND m.eval_cp < 350
-        ) THEN 'opp_blunder'
-        WHEN EXISTS (
-            SELECT 1 FROM moves m
-            WHERE m.game_id = g.game_id
-              AND m.is_player = FALSE
-              AND m.win_pct_drop > 12.0
-              AND m.eval_cp < 350
-        ) THEN 'opp_mistake'
-        WHEN NOT EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.is_player = FALSE
-        ) AND EXISTS (
-            SELECT 1 FROM (
-                SELECT
-                    eval_cp,
-                    LAG(eval_cp, 1, 20) OVER (ORDER BY ply) AS prev_player_eval
-                FROM moves
-                WHERE game_id = g.game_id AND is_player = TRUE
-            ) s
-            WHERE s.prev_player_eval < 300 AND (s.eval_cp - s.prev_player_eval) >= 220
-        ) THEN 'opp_blunder'
-        WHEN NOT EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.is_player = FALSE
-        ) AND EXISTS (
-            SELECT 1 FROM (
-                SELECT
-                    eval_cp,
-                    LAG(eval_cp, 1, 20) OVER (ORDER BY ply) AS prev_player_eval
-                FROM moves
-                WHERE game_id = g.game_id AND is_player = TRUE
-            ) s
-            WHERE s.prev_player_eval < 300 AND (s.eval_cp - s.prev_player_eval) >= 110
-        ) THEN 'opp_mistake'
-        WHEN g.win_termination = 'timeout' OR g.pgn_raw ILIKE '%%won on time%%' THEN 'opp_timeout_clean'
+        WHEN COALESCE(gms.has_opp_blunder, 0) = 1 THEN 'opp_blunder'
+        WHEN COALESCE(gms.has_opp_mistake, 0) = 1 THEN 'opp_mistake'
+        WHEN COALESCE(gms.has_opp_moves, 0) = 0 AND COALESCE(gms.has_legacy_opp_blunder, 0) = 1 THEN 'opp_blunder'
+        WHEN COALESCE(gms.has_opp_moves, 0) = 0 AND COALESCE(gms.has_legacy_opp_mistake, 0) = 1 THEN 'opp_mistake'
+        WHEN g.win_termination = 'timeout' OR {db.sql_ilike("g.pgn_raw", "'%%won on time%%'", backend=DB_BACKEND)} THEN 'opp_timeout_clean'
         WHEN g.analyzed = TRUE THEN 'outplayed'
         ELSE 'unanalyzed'
     END
 )
 """
 
-# Dynamic SQL expression for how a win terminated (checkmated, resigned, timeout, abandoned, etc.)
+MY_BOOK_MOVES_EXPR = "COALESCE(gms.my_book_moves, 0)"
 
-
-
-FIRST_DEV_PLY_EXPR = """
-(
-    SELECT MIN(m.ply)
-    FROM moves m
-    WHERE m.game_id = g.game_id
-      AND (
-          m.classification IN ('inaccuracy', 'mistake', 'blunder')
-          OR COALESCE(m.win_pct_drop, 0) > 3.5
-      )
-)
-"""
-
-BOOK_END_PLY_EXPR = f"""
+LEFT_BOOK_FIRST_EXPR = """
 CASE
-    WHEN {FIRST_DEV_PLY_EXPR} IS NOT NULL THEN GREATEST(0, {FIRST_DEV_PLY_EXPR} - 1)
-    ELSE LEAST(COALESCE((SELECT MAX(m.ply) FROM moves m WHERE m.game_id = g.game_id), 0), 12)
-END
-"""
-
-MY_BOOK_MOVES_EXPR = f"""
-(
-    SELECT COUNT(*)
-    FROM moves m
-    WHERE m.game_id = g.game_id
-      AND m.is_player = TRUE
-      AND m.ply <= ({BOOK_END_PLY_EXPR})
-)
-"""
-
-LEFT_BOOK_FIRST_EXPR = f"""
-CASE
-    WHEN NOT EXISTS (SELECT 1 FROM moves m WHERE m.game_id = g.game_id) THEN NULL
-    WHEN {FIRST_DEV_PLY_EXPR} IS NULL THEN 'neither'
-    WHEN (
-        SELECT m.is_player
-        FROM moves m
-        WHERE m.game_id = g.game_id AND m.ply = ({FIRST_DEV_PLY_EXPR})
-        LIMIT 1
-    ) = TRUE THEN 'me'
+    WHEN COALESCE(gms.move_count, 0) = 0 THEN NULL
+    WHEN gms.first_dev_ply IS NULL THEN 'neither'
+    WHEN gms.first_dev_is_player = 1 THEN 'me'
     ELSE 'opponent'
 END
 """
 
-MOVE_COUNT_EXPR = "COALESCE(g.total_moves, (SELECT (MAX(m.ply) + 1) / 2 FROM moves m WHERE m.game_id = g.game_id))"
+MOVE_COUNT_EXPR = f"COALESCE(g.total_moves, {db.sql_int_cast('FLOOR((gms.max_ply + 1) / 2.0)', backend=DB_BACKEND)})"
 
 GAME_FLOW_EXPR = """
 COALESCE(
     g.game_flow,
     CASE
         WHEN g.analyzed = FALSE THEN 'unanalyzed'
-        WHEN g.result = 'win' AND EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.eval_cp <= -160
-        ) THEN 'comeback_win'
-        WHEN g.result = 'win' AND EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.eval_cp >= 160
-        ) AND NOT EXISTS (
-            SELECT 1 FROM moves m
-            WHERE m.game_id = g.game_id
-              AND m.eval_cp < 40
-              AND m.ply > (
-                  SELECT MIN(m2.ply) FROM moves m2 WHERE m2.game_id = g.game_id AND m2.eval_cp >= 160
-              )
-        ) THEN 'wire_to_wire_win'
-        WHEN g.result = 'win' AND EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.eval_cp >= 160
-        ) THEN 'wild_seesaw'
-        WHEN g.result = 'loss' AND EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.eval_cp >= 160
-        ) THEN 'threw_winning_game'
-        WHEN g.result = 'loss' AND EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.eval_cp <= -160
-        ) THEN 'crushed_from_start'
-        WHEN g.result = 'draw' AND EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.eval_cp >= 160
-        ) AND EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.eval_cp <= -160
-        ) THEN 'wild_seesaw'
-        WHEN g.result = 'draw' AND EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.eval_cp >= 200
-        ) THEN 'threw_winning_game'
-        WHEN g.result = 'draw' AND EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.eval_cp <= -200
-        ) THEN 'comeback_win'
+        WHEN g.result = 'win' AND gms.min_eval_cp <= -160 THEN 'comeback_win'
+        WHEN g.result = 'win' AND gms.max_eval_cp >= 160 AND COALESCE(gms.has_post_lead_dip, 0) = 0 THEN 'wire_to_wire_win'
+        WHEN g.result = 'win' AND gms.max_eval_cp >= 160 THEN 'wild_seesaw'
+        WHEN g.result = 'loss' AND gms.max_eval_cp >= 160 THEN 'threw_winning_game'
+        WHEN g.result = 'loss' AND gms.min_eval_cp <= -160 THEN 'crushed_from_start'
+        WHEN g.result = 'draw' AND gms.max_eval_cp >= 160 AND gms.min_eval_cp <= -160 THEN 'wild_seesaw'
+        WHEN g.result = 'draw' AND gms.max_eval_cp >= 200 THEN 'threw_winning_game'
+        WHEN g.result = 'draw' AND gms.min_eval_cp <= -200 THEN 'comeback_win'
         ELSE 'close_grind'
     END
 )
 """
 
-WIN_TERM_EXPR = """
+WIN_TERM_EXPR = f"""
 COALESCE(
     g.win_termination,
     CASE
         WHEN g.result != 'win' THEN NULL
-        WHEN g.pgn_raw ILIKE '%%won by checkmate%%' THEN 'checkmated'
-        WHEN g.pgn_raw ILIKE '%%won by resignation%%' THEN 'resigned'
-        WHEN g.pgn_raw ILIKE '%%won on time%%' THEN 'timeout'
-        WHEN g.pgn_raw ILIKE '%%game abandoned%%' THEN 'abandoned'
+        WHEN {db.sql_ilike("g.pgn_raw", "'%%won by checkmate%%'", backend=DB_BACKEND)} THEN 'checkmated'
+        WHEN {db.sql_ilike("g.pgn_raw", "'%%won by resignation%%'", backend=DB_BACKEND)} THEN 'resigned'
+        WHEN {db.sql_ilike("g.pgn_raw", "'%%won on time%%'", backend=DB_BACKEND)} THEN 'timeout'
+        WHEN {db.sql_ilike("g.pgn_raw", "'%%game abandoned%%'", backend=DB_BACKEND)} THEN 'abandoned'
         ELSE 'other'
     END
 )
@@ -349,13 +329,7 @@ COALESCE(
 END_PHASE_EXPR = """
 COALESCE(
     g.end_phase,
-    (
-        SELECT m.phase
-        FROM moves m
-        WHERE m.game_id = g.game_id
-        ORDER BY m.ply DESC
-        LIMIT 1
-    ),
+    gms.end_phase,
     CASE WHEN g.analyzed = TRUE THEN 'middlegame' ELSE NULL END
 )
 """
@@ -364,24 +338,10 @@ ENDGAME_ENTRY_EXPR = """
 COALESCE(
     g.endgame_entry_state,
     CASE
-        WHEN g.analyzed = FALSE AND NOT EXISTS (SELECT 1 FROM moves m WHERE m.game_id = g.game_id) THEN NULL
-        WHEN NOT EXISTS (
-            SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.phase = 'endgame'
-        ) THEN 'not_reached'
-        WHEN (
-            SELECT m.eval_cp
-            FROM moves m
-            WHERE m.game_id = g.game_id AND m.phase = 'endgame'
-            ORDER BY m.ply ASC
-            LIMIT 1
-        ) >= 100 THEN 'winning'
-        WHEN (
-            SELECT m.eval_cp
-            FROM moves m
-            WHERE m.game_id = g.game_id AND m.phase = 'endgame'
-            ORDER BY m.ply ASC
-            LIMIT 1
-        ) <= -100 THEN 'behind'
+        WHEN g.analyzed = FALSE AND COALESCE(gms.move_count, 0) = 0 THEN NULL
+        WHEN COALESCE(gms.has_endgame, 0) = 0 THEN 'not_reached'
+        WHEN gms.endgame_entry_eval >= 100 THEN 'winning'
+        WHEN gms.endgame_entry_eval <= -100 THEN 'behind'
         ELSE 'level'
     END
 )
@@ -390,27 +350,119 @@ COALESCE(
 
 def ensure_schema_columns():
     try:
-        with psycopg.connect(DB_DSN) as conn:
-            with conn.cursor() as cur:
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS opp_api_accuracy REAL;")
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS caps_accuracy REAL;")
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS opp_caps_accuracy REAL;")
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS opp_computed_accuracy REAL;")
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS loss_cause VARCHAR(32);")
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS win_cause VARCHAR(32);")
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS game_flow VARCHAR(32);")
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS end_phase VARCHAR(16);")
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS endgame_entry_state VARCHAR(16);")
-                cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS win_termination VARCHAR(32);")
-                cur.execute("ALTER TABLE moves ADD COLUMN IF NOT EXISTS is_player BOOLEAN DEFAULT TRUE;")
-            conn.commit()
+        with db.connect(dict_rows=False, backend=DB_BACKEND) as conn:
+            db.ensure_schema(conn, backend=DB_BACKEND)
     except Exception as e:
         print(f"Schema migration check warning: {e}")
 
 
 @app.on_event("startup")
 def on_startup():
-    ensure_schema_columns()
+    # Schema checks only. Data tasks (sync / reclassification) are triggered explicitly
+    # from the Data page and executed by the worker, never automatically on API boot.
+    def _init_schema():
+        try:
+            db.wait_for_db(max_wait_sec=60, backend=DB_BACKEND)
+        except Exception as e:
+            print(f"Database startup wait warning: {e}")
+            return
+        ensure_schema_columns()
+        try:
+            with db.connect(dict_rows=False, backend=DB_BACKEND) as conn:
+                jobs.ensure_runs_table(conn, DB_BACKEND)
+        except Exception as e:
+            print(f"sync_runs table check warning: {e}")
+
+    threading.Thread(target=_init_schema, daemon=True).start()
+
+
+# ------------------------------------------------------------------------------
+# Admin: data sync & reclassification runs (see backend/jobs.py)
+# ------------------------------------------------------------------------------
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
+
+
+def _can_admin(request: Request, token: Optional[str]) -> bool:
+    if auth.iap_enabled():
+        return auth.is_admin(request.state.user_email)
+    if ADMIN_TOKEN:
+        return hmac.compare_digest((token or "").encode(), ADMIN_TOKEN.encode())
+    return True
+
+
+def _require_admin(request: Request, token: Optional[str]) -> None:
+    if _can_admin(request, token):
+        return
+    if auth.iap_enabled():
+        raise HTTPException(status_code=403, detail="Only admins can start or cancel runs")
+    raise HTTPException(status_code=401, detail="Admin token required")
+
+
+class RunRequest(BaseModel):
+    task: str
+    mode: Optional[str] = None
+
+
+@app.get("/api/admin/status")
+def admin_status(request: Request, x_admin_token: Optional[str] = Header(None)):
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        jobs.ensure_runs_table(conn, DB_BACKEND)
+        active = jobs.active_run(conn, DB_BACKEND)
+        runs = jobs.list_runs(conn, limit=20)
+    return {
+        "auth_mode": auth.AUTH_MODE,
+        "user_email": request.state.user_email,
+        # Token entry box on the Data page: only for token mode (not IAP).
+        "auth_required": bool(ADMIN_TOKEN) and not auth.iap_enabled(),
+        "can_admin": _can_admin(request, x_admin_token),
+        "runner": jobs.job_runner(),
+        "sync_modes": [
+            {"id": k, "label": v["label"], "default": k == jobs.DEFAULT_SYNC_MODE}
+            for k, v in jobs.SYNC_MODES.items()
+        ],
+        "active_run": active,
+        "runs": runs,
+    }
+
+
+@app.post("/api/admin/runs", status_code=202)
+def start_run(req: RunRequest, request: Request, x_admin_token: Optional[str] = Header(None)):
+    _require_admin(request, x_admin_token)
+    if req.task == jobs.TASK_SYNC:
+        mode = req.mode or jobs.DEFAULT_SYNC_MODE
+        if mode not in jobs.SYNC_MODES:
+            raise HTTPException(status_code=400, detail=f"Unknown sync mode '{mode}'")
+    elif req.task == jobs.TASK_RECLASSIFY:
+        mode = None
+    else:
+        raise HTTPException(status_code=400, detail=f"Unknown task '{req.task}'")
+
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        jobs.ensure_runs_table(conn, DB_BACKEND)
+        active = jobs.active_run(conn, DB_BACKEND)
+        if active:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A {active['task']} run is already {active['status']}; wait for it to finish.",
+            )
+        run_id = jobs.create_run(
+            conn, DB_BACKEND, req.task, mode, source="ui", requested_by=request.state.user_email
+        )
+        try:
+            jobs.dispatch(run_id)
+        except Exception as e:
+            jobs.finish_run(conn, DB_BACKEND, run_id, jobs.STATUS_FAILED, f"Could not start worker: {e}")
+            raise HTTPException(status_code=502, detail=str(e))
+        return jobs.get_run(conn, run_id)
+
+
+@app.post("/api/admin/runs/{run_id}/cancel")
+def cancel_run(run_id: str, request: Request, x_admin_token: Optional[str] = Header(None)):
+    _require_admin(request, x_admin_token)
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        if not jobs.cancel_queued_run(conn, DB_BACKEND, run_id):
+            raise HTTPException(status_code=409, detail="Only queued runs can be cancelled")
+        return jobs.get_run(conn, run_id)
 
 
 def apply_accuracy_bucket(clauses: list, params: list, expr: str, bucket: Optional[str]):
@@ -500,13 +552,13 @@ def build_filters(
         clauses.append("g.player_color = %s")
         params.append(color)
     if start_date:
-        clauses.append("g.played_at >= %s::date")
+        clauses.append(f"g.played_at >= {db.sql_date_cast('%s', backend=DB_BACKEND)}")
         params.append(start_date)
     if end_date:
-        clauses.append("g.played_at < (%s::date + INTERVAL '1 day')")
+        clauses.append(f"g.played_at < {db.sql_date_add_one_day('%s', backend=DB_BACKEND)}")
         params.append(end_date)
     if not start_date and not end_date and days and days > 0:
-        clauses.append("g.played_at >= NOW() - (%s || ' days')::INTERVAL")
+        clauses.append(f"g.played_at >= {db.sql_days_ago('%s', backend=DB_BACKEND)}")
         params.append(days)
     if eco_code:
         clauses.append("g.eco_code = %s")
@@ -520,11 +572,13 @@ def build_filters(
             p for p, canonical in KNOWN_OPENING_FAMILIES if canonical == opening_family
         ]
         if family_patterns:
-            like_clauses = " OR ".join(["g.opening_name ILIKE %s" for _ in family_patterns])
+            like_clauses = " OR ".join(
+                [db.sql_ilike("g.opening_name", "%s", backend=DB_BACKEND) for _ in family_patterns]
+            )
             clauses.append(f"({like_clauses})")
             params.extend([f"%{pat}%" for pat in family_patterns])
         else:
-            clauses.append("g.opening_name ILIKE %s")
+            clauses.append(db.sql_ilike("g.opening_name", "%s", backend=DB_BACKEND))
             params.append(f"{opening_family}%")
 
     p_acc_expr, o_acc_expr, diff_acc_expr = resolve_acc_exprs(accuracy_scale)
@@ -555,7 +609,8 @@ def build_filters(
     if opp_rating_bucket and opp_rating_bucket != "all":
         try:
             bucket_floor = int(opp_rating_bucket)
-            clauses.append("g.opponent_rating IS NOT NULL AND (FLOOR(g.opponent_rating / 100.0)::int * 100) = %s")
+            floor_int = db.sql_int_cast("FLOOR(g.opponent_rating / 100.0)", backend=DB_BACKEND)
+            clauses.append(f"g.opponent_rating IS NOT NULL AND ({floor_int} * 100) = %s")
             params.append(bucket_floor)
         except ValueError:
             pass
@@ -567,7 +622,7 @@ def build_filters(
             "m_flt.phase = 'opening'",
         ]
         if mistake_move_num is not None:
-            m_sub_clauses.append("CEIL(m_flt.ply / 2.0)::int = %s")
+            m_sub_clauses.append(f"{db.sql_int_cast('CEIL(m_flt.ply / 2.0)', backend=DB_BACKEND)} = %s")
             params.append(mistake_move_num)
         if mistake_move_san:
             m_sub_clauses.append("m_flt.move_san = %s")
@@ -584,7 +639,7 @@ def build_filters(
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "backend": DB_BACKEND}
 
 
 @app.get("/api/openings")
@@ -602,21 +657,22 @@ def list_openings_hierarchy(
         start_date=start_date,
         end_date=end_date,
     )
-    with psycopg.connect(DB_DSN, row_factory=dict_row) as conn:
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
         with conn.cursor() as cur:
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     g.eco_code,
                     g.opening_name,
                     COUNT(*) AS games,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE g.result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct
+                    ROUND(100.0 * COUNT(CASE WHEN g.result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct
                 FROM games g
                 WHERE {where_sql}
                   AND g.opening_name IS NOT NULL
                   AND g.opening_name != 'Unknown'
                 GROUP BY g.eco_code, g.opening_name
-                ORDER BY games DESC
+                ORDER BY games DESC, g.eco_code, g.opening_name
                 """,
                 params,
             )
@@ -728,7 +784,7 @@ def get_ratings_summary(
     accuracy_scale: Optional[str] = Query("chesscom"),
 ):
     p_acc_expr, o_acc_expr, diff_acc_expr = resolve_acc_exprs(accuracy_scale)
-    with psycopg.connect(DB_DSN, row_factory=dict_row) as conn:
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
         with conn.cursor() as cur:
             color_clause = ""
             base_params = []
@@ -736,23 +792,48 @@ def get_ratings_summary(
                 color_clause = "AND g.player_color = %s"
                 base_params.append(color)
 
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
-                    g.time_class,
-                    COUNT(*) AS total_games,
-                    COUNT(*) FILTER (WHERE g.result = 'win') AS wins,
-                    COUNT(*) FILTER (WHERE g.result = 'draw') AS draws,
-                    COUNT(*) FILTER (WHERE g.result = 'loss') AS losses,
-                    (ARRAY_AGG(g.player_rating ORDER BY g.played_at DESC) FILTER (WHERE g.player_rating IS NOT NULL))[1] AS current_rating,
-                    MAX(g.player_rating) AS peak_rating,
-                    MAX(g.played_at) AS last_played_at
-                FROM games g
-                WHERE g.time_class IN ('bullet', 'blitz', 'rapid', 'daily')
-                  {color_clause}
-                GROUP BY g.time_class
+                    t.time_class,
+                    t.total_games,
+                    t.wins,
+                    t.draws,
+                    t.losses,
+                    r.player_rating AS current_rating,
+                    t.peak_rating,
+                    t.last_played_at
+                FROM (
+                    SELECT
+                        g.time_class,
+                        COUNT(*) AS total_games,
+                        COUNT(CASE WHEN g.result = 'win' THEN 1 END) AS wins,
+                        COUNT(CASE WHEN g.result = 'draw' THEN 1 END) AS draws,
+                        COUNT(CASE WHEN g.result = 'loss' THEN 1 END) AS losses,
+                        MAX(g.player_rating) AS peak_rating,
+                        MAX(g.played_at) AS last_played_at
+                    FROM games g
+                    WHERE g.time_class IN ('bullet', 'blitz', 'rapid', 'daily')
+                      {color_clause}
+                    GROUP BY g.time_class
+                ) t
+                LEFT JOIN (
+                    SELECT time_class, player_rating
+                    FROM (
+                        SELECT
+                            g.time_class,
+                            g.player_rating,
+                            ROW_NUMBER() OVER (PARTITION BY g.time_class ORDER BY g.played_at DESC) AS rn
+                        FROM games g
+                        WHERE g.time_class IN ('bullet', 'blitz', 'rapid', 'daily')
+                          AND g.player_rating IS NOT NULL
+                          {color_clause}
+                    ) ranked
+                    WHERE rn = 1
+                ) r ON r.time_class = t.time_class
                 """,
-                base_params,
+                [*base_params, *base_params],
             )
             all_time_rows = {r["time_class"]: r for r in cur.fetchall()}
 
@@ -763,7 +844,8 @@ def get_ratings_summary(
                 start_date=start_date,
                 end_date=end_date,
             )
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     g.time_class,
@@ -774,6 +856,7 @@ def get_ratings_summary(
                     {p_acc_expr} AS acc,
                     g.opening_name
                 FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {period_where}
                   AND g.time_class IN ('bullet', 'blitz', 'rapid', 'daily')
                 ORDER BY g.played_at ASC
@@ -875,127 +958,8 @@ def get_ratings_summary(
 
 
 
-BRILLIANT_PIECE_VALUES = {
-    chess.PAWN: 1,
-    chess.KNIGHT: 3,
-    chess.BISHOP: 3,
-    chess.ROOK: 5,
-    chess.QUEEN: 9,
-}
-
-
-def _cp_to_win_pct_backend(cp: int) -> float:
-    c = max(-1000, min(1000, int(cp)))
-    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * c)) - 1.0)
-
-
-def _board_material_balance(board: chess.Board, color: chess.Color) -> int:
-    mine = sum(len(board.pieces(pt, color)) * val for pt, val in BRILLIANT_PIECE_VALUES.items())
-    theirs = sum(len(board.pieces(pt, not color)) * val for pt, val in BRILLIANT_PIECE_VALUES.items())
-    return mine - theirs
-
-
-def evaluate_true_sacrifice_on_board(
-    board_before: chess.Board,
-    move: chess.Move,
-    mover_color: chess.Color,
-) -> bool:
-    moved_piece = board_before.piece_at(move.from_square)
-    if not moved_piece:
-        return False
-    moved_val = BRILLIANT_PIECE_VALUES.get(moved_piece.piece_type, 0)
-    is_capture = board_before.is_capture(move)
-    if board_before.is_en_passant(move):
-        captured_val = 1
-    elif is_capture:
-        cap_piece = board_before.piece_at(move.to_square)
-        captured_val = BRILLIANT_PIECE_VALUES.get(cap_piece.piece_type, 0) if cap_piece else 0
-    else:
-        captured_val = 0
-
-    mat_before = _board_material_balance(board_before, mover_color)
-
-    pre_hanging_squares = set()
-    for sq, piece in board_before.piece_map().items():
-        if piece.color == mover_color and BRILLIANT_PIECE_VALUES.get(piece.piece_type, 0) >= 3:
-            opp_att = len(board_before.attackers(not mover_color, sq))
-            my_def = len(board_before.attackers(mover_color, sq))
-            if opp_att > my_def:
-                pre_hanging_squares.add(sq)
-
-    board_after = board_before.copy(stack=False)
-    board_after.push(move)
-    mat_after = _board_material_balance(board_after, mover_color)
-
-    if (mat_before - mat_after) >= 2:
-        return True
-
-    if moved_val >= 3 and (not is_capture or captured_val < moved_val):
-        opp_attackers = board_after.attackers(not mover_color, move.to_square)
-        my_defenders = board_after.attackers(mover_color, move.to_square)
-        if len(opp_attackers) > 0:
-            min_opp_val = min(
-                BRILLIANT_PIECE_VALUES.get(board_after.piece_at(sq).piece_type, 9)
-                for sq in opp_attackers
-                if board_after.piece_at(sq) is not None
-            )
-            if min_opp_val < moved_val or len(opp_attackers) > len(my_defenders):
-                return True
-
-    for sq, piece in board_after.piece_map().items():
-        if sq == move.to_square or sq in pre_hanging_squares:
-            continue
-        p_val = BRILLIANT_PIECE_VALUES.get(piece.piece_type, 0)
-        if piece.color == mover_color and p_val >= 3:
-            opp_att = len(board_after.attackers(not mover_color, sq))
-            my_def = len(board_after.attackers(mover_color, sq))
-            if opp_att > 0 and opp_att > my_def:
-                return True
-
-    return False
-
-
-def compute_pgn_sacrifice_plies(pgn_raw: Optional[str]) -> dict[int, bool]:
-    if not pgn_raw:
-        return {}
-    try:
-        pgn_game = chess.pgn.read_game(io.StringIO(pgn_raw))
-        if not pgn_game:
-            return {}
-        board = pgn_game.board()
-        sac_by_ply: dict[int, bool] = {}
-        for ply_idx, move in enumerate(pgn_game.mainline_moves(), start=1):
-            mover = board.turn
-            sac_by_ply[ply_idx] = evaluate_true_sacrifice_on_board(board, move, mover)
-            board.push(move)
-        return sac_by_ply
-    except Exception:
-        return {}
-
-
-def is_brilliant_sacrifice_move(
-    is_true_sac: bool,
-    classification: str,
-    win_pct_drop: float,
-    eval_cp: Optional[int],
-    prev_eval_cp: Optional[int],
-) -> bool:
-    if not is_true_sac:
-        return False
-    if classification in ("blunder", "mistake", "inaccuracy"):
-        return False
-    drop = float(win_pct_drop or 0.0)
-    if drop > 2.0:
-        return False
-    if eval_cp is None:
-        return classification == "brilliant"
-    post_wp = _cp_to_win_pct_backend(eval_cp)
-    prev_wp = _cp_to_win_pct_backend(prev_eval_cp) if prev_eval_cp is not None else min(100.0, post_wp + drop)
-    return (post_wp >= 45.0) and (prev_wp <= 86.0)
-
-
 def _compute_insights_payload(
-    conn: psycopg.Connection,
+    conn,
     time_class: Optional[str],
     color: Optional[str],
     days: Optional[int],
@@ -1052,19 +1016,21 @@ def _compute_insights_payload(
     if True:
         with conn.cursor() as cur:
             # 1. Summary KPIs
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     COUNT(*) AS total_games,
-                    COUNT(*) FILTER (WHERE analyzed) AS analyzed_games,
-                    ROUND(AVG({p_acc_expr})::numeric, 1) AS avg_accuracy,
-                    ROUND(AVG({o_acc_expr})::numeric, 1) AS avg_opp_accuracy,
-                    ROUND(AVG({diff_expr})::numeric, 1) AS avg_acc_diff,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_rate,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'draw') / NULLIF(COUNT(*), 0), 1) AS draw_rate,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'loss') / NULLIF(COUNT(*), 0), 1) AS loss_rate,
-                    ROUND(AVG({MOVE_COUNT_EXPR})::numeric, 1) AS avg_moves
+                    COUNT(CASE WHEN g.analyzed = TRUE THEN 1 END) AS analyzed_games,
+                    {db.sql_round(f"AVG({p_acc_expr})", 1, backend=DB_BACKEND)} AS avg_accuracy,
+                    {db.sql_round(f"AVG({o_acc_expr})", 1, backend=DB_BACKEND)} AS avg_opp_accuracy,
+                    {db.sql_round(f"AVG({diff_expr})", 1, backend=DB_BACKEND)} AS avg_acc_diff,
+                    ROUND(100.0 * COUNT(CASE WHEN g.result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_rate,
+                    ROUND(100.0 * COUNT(CASE WHEN g.result = 'draw' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS draw_rate,
+                    ROUND(100.0 * COUNT(CASE WHEN g.result = 'loss' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS loss_rate,
+                    {db.sql_round(f"AVG({MOVE_COUNT_EXPR})", 1, backend=DB_BACKEND)} AS avg_moves
                 FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                 """,
                 params,
@@ -1072,48 +1038,52 @@ def _compute_insights_payload(
             summary = cur.fetchone()
 
             # 2. Time of Day Breakdown (0-23 UTC)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
-                    hour_of_day AS hour,
+                    g.hour_of_day AS hour,
                     COUNT(*) AS games,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct,
-                    ROUND(AVG({p_acc_expr})::numeric, 1) AS accuracy,
-                    ROUND(AVG({o_acc_expr})::numeric, 1) AS opp_accuracy
+                    ROUND(100.0 * COUNT(CASE WHEN g.result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct,
+                    {db.sql_round(f"AVG({p_acc_expr})", 1, backend=DB_BACKEND)} AS accuracy,
+                    {db.sql_round(f"AVG({o_acc_expr})", 1, backend=DB_BACKEND)} AS opp_accuracy
                 FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
-                GROUP BY hour_of_day
-                ORDER BY hour_of_day
+                GROUP BY g.hour_of_day
+                ORDER BY g.hour_of_day
                 """,
                 params,
             )
             by_hour = cur.fetchall()
 
             # 3. Openings Breakdown grouped by Opening Family (with variant drill-down list & Chess.com vs Lichess scales)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
-                    player_color,
-                    eco_code,
-                    opening_name,
+                    g.player_color,
+                    g.eco_code,
+                    g.opening_name,
                     COUNT(*) AS games,
-                    COUNT(*) FILTER (WHERE result = 'win') AS wins,
-                    COUNT(*) FILTER (WHERE result = 'draw') AS draws,
-                    COUNT(*) FILTER (WHERE result = 'loss') AS losses,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct,
-                    ROUND(AVG({p_acc_expr})::numeric, 1) AS accuracy,
-                    ROUND(AVG({o_acc_expr})::numeric, 1) AS opp_accuracy,
-                    ROUND(AVG({diff_expr})::numeric, 1) AS acc_diff,
-                    ROUND(AVG({PLAYER_CHESSCOM_EXPR})::numeric, 1) AS chesscom_accuracy,
-                    ROUND(AVG({PLAYER_LICHESS_EXPR})::numeric, 1) AS lichess_accuracy,
-                    ROUND(AVG({OPP_CHESSCOM_EXPR})::numeric, 1) AS opp_chesscom_accuracy,
-                    ROUND(AVG({OPP_LICHESS_EXPR})::numeric, 1) AS opp_lichess_accuracy,
-                    ROUND(AVG(({PLAYER_CHESSCOM_EXPR}) - ({OPP_CHESSCOM_EXPR}))::numeric, 1) AS chesscom_acc_diff,
-                    ROUND(AVG(({PLAYER_LICHESS_EXPR}) - ({OPP_LICHESS_EXPR}))::numeric, 1) AS lichess_acc_diff
+                    COUNT(CASE WHEN g.result = 'win' THEN 1 END) AS wins,
+                    COUNT(CASE WHEN g.result = 'draw' THEN 1 END) AS draws,
+                    COUNT(CASE WHEN g.result = 'loss' THEN 1 END) AS losses,
+                    ROUND(100.0 * COUNT(CASE WHEN g.result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct,
+                    {db.sql_round(f"AVG({p_acc_expr})", 1, backend=DB_BACKEND)} AS accuracy,
+                    {db.sql_round(f"AVG({o_acc_expr})", 1, backend=DB_BACKEND)} AS opp_accuracy,
+                    {db.sql_round(f"AVG({diff_expr})", 1, backend=DB_BACKEND)} AS acc_diff,
+                    {db.sql_round(f"AVG({PLAYER_CHESSCOM_EXPR})", 1, backend=DB_BACKEND)} AS chesscom_accuracy,
+                    {db.sql_round(f"AVG({PLAYER_LICHESS_EXPR})", 1, backend=DB_BACKEND)} AS lichess_accuracy,
+                    {db.sql_round(f"AVG({OPP_CHESSCOM_EXPR})", 1, backend=DB_BACKEND)} AS opp_chesscom_accuracy,
+                    {db.sql_round(f"AVG({OPP_LICHESS_EXPR})", 1, backend=DB_BACKEND)} AS opp_lichess_accuracy,
+                    {db.sql_round(f"AVG(({PLAYER_CHESSCOM_EXPR}) - ({OPP_CHESSCOM_EXPR}))", 1, backend=DB_BACKEND)} AS chesscom_acc_diff,
+                    {db.sql_round(f"AVG(({PLAYER_LICHESS_EXPR}) - ({OPP_LICHESS_EXPR}))", 1, backend=DB_BACKEND)} AS lichess_acc_diff
                 FROM games g
-                WHERE {where_sql} AND opening_name IS NOT NULL AND opening_name != 'Unknown'
-                GROUP BY player_color, eco_code, opening_name
-                ORDER BY games DESC
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                WHERE {where_sql} AND g.opening_name IS NOT NULL AND g.opening_name != 'Unknown'
+                GROUP BY g.player_color, g.eco_code, g.opening_name
+                ORDER BY games DESC, g.player_color, g.eco_code, g.opening_name
                 """,
                 params,
             )
@@ -1196,7 +1166,8 @@ def _compute_insights_payload(
             openings = openings[:15]
 
             # 4. Move Quality by Game Phase (My Moves vs Opponent Moves)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     m.is_player,
@@ -1205,6 +1176,7 @@ def _compute_insights_payload(
                     COUNT(*) AS count
                 FROM moves m
                 JOIN games g ON g.game_id = m.game_id
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                 GROUP BY m.is_player, m.phase, m.classification
                 """,
@@ -1218,10 +1190,12 @@ def _compute_insights_payload(
                 if days and 0 < days <= 60:
                     effective_granularity = "day"
                 elif start_date or end_date:
-                    cur.execute(
+                    db.execute(
+                        cur,
                         f"""
-                        SELECT EXTRACT(EPOCH FROM (MAX(played_at) - MIN(played_at))) / 86400.0 AS span_days
+                        SELECT {db.sql_epoch_diff_days('MAX(g.played_at)', 'MIN(g.played_at)', backend=DB_BACKEND)} AS span_days
                         FROM games g
+                        LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                         WHERE {where_sql}
                         """,
                         params,
@@ -1233,24 +1207,26 @@ def _compute_insights_payload(
                     effective_granularity = "week"
 
             if effective_granularity == "game":
-                cur.execute(
+                db.execute(
+                    cur,
                     f"""
                     SELECT * FROM (
                         SELECT
                             g.game_id,
-                            TO_CHAR(g.played_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI') AS label,
-                            TO_CHAR(g.played_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') AS full_date,
+                            {db.sql_format_date('g.played_at', 'mdhm', backend=DB_BACKEND)} AS label,
+                            {db.sql_format_date('g.played_at', 'ymdhm', backend=DB_BACKEND)} AS full_date,
                             g.played_at,
                             1 AS games,
-                            ROUND({p_acc_expr}::numeric, 1) AS accuracy,
-                            ROUND({o_acc_expr}::numeric, 1) AS opp_accuracy,
-                            ROUND({diff_expr}::numeric, 1) AS acc_diff,
+                            {db.sql_round(p_acc_expr, 1, backend=DB_BACKEND)} AS accuracy,
+                            {db.sql_round(o_acc_expr, 1, backend=DB_BACKEND)} AS opp_accuracy,
+                            {db.sql_round(diff_expr, 1, backend=DB_BACKEND)} AS acc_diff,
                             g.player_rating AS rating,
                             g.result,
                             g.opening_name
                         FROM games g
+                        LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                         WHERE {where_sql}
-                        ORDER BY g.played_at DESC
+                        ORDER BY g.played_at DESC, g.game_id DESC
                         LIMIT 250
                     ) recent_games
                     ORDER BY played_at ASC
@@ -1260,42 +1236,71 @@ def _compute_insights_payload(
                 trends = cur.fetchall()
             else:
                 trunc_unit = "day" if effective_granularity == "day" else "week"
-                cur.execute(
+                date_trunc_expr = (
+                    f"DATE_TRUNC('{trunc_unit}', g.played_at AT TIME ZONE 'UTC')"
+                    if DB_BACKEND == "postgres"
+                    else f"DATE_TRUNC('{trunc_unit}', g.played_at)"
+                )
+                db.execute(
+                    cur,
                     f"""
+                    WITH bucketed AS (
+                        SELECT
+                            {date_trunc_expr} AS bucket_dt,
+                            g.result,
+                            {p_acc_expr} AS p_acc,
+                            {o_acc_expr} AS o_acc,
+                            {diff_expr} AS d_acc,
+                            g.player_rating,
+                            g.played_at
+                        FROM games g
+                        LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                        WHERE {where_sql}
+                    ),
+                    latest_ratings AS (
+                        SELECT
+                            bucket_dt,
+                            player_rating,
+                            ROW_NUMBER() OVER (PARTITION BY bucket_dt ORDER BY played_at DESC) AS rn
+                        FROM bucketed
+                        WHERE player_rating IS NOT NULL
+                    )
                     SELECT
-                        TO_CHAR(DATE_TRUNC('{trunc_unit}', played_at), 'YYYY-MM-DD') AS label,
-                        TO_CHAR(DATE_TRUNC('{trunc_unit}', played_at), 'YYYY-MM-DD') AS full_date,
+                        {db.sql_format_date('b.bucket_dt', 'ymd', backend=DB_BACKEND)} AS label,
+                        {db.sql_format_date('b.bucket_dt', 'ymd', backend=DB_BACKEND)} AS full_date,
                         COUNT(*) AS games,
-                        COUNT(*) FILTER (WHERE result = 'win') AS wins,
-                        COUNT(*) FILTER (WHERE result = 'draw') AS draws,
-                        COUNT(*) FILTER (WHERE result = 'loss') AS losses,
-                        ROUND(AVG({p_acc_expr})::numeric, 1) AS accuracy,
-                        ROUND(AVG({o_acc_expr})::numeric, 1) AS opp_accuracy,
-                        ROUND(AVG({diff_expr})::numeric, 1) AS acc_diff,
-                        (ARRAY_AGG(player_rating ORDER BY played_at DESC) FILTER (WHERE player_rating IS NOT NULL))[1] AS rating
-                    FROM games g
-                    WHERE {where_sql}
-                    GROUP BY DATE_TRUNC('{trunc_unit}', played_at)
-                    ORDER BY DATE_TRUNC('{trunc_unit}', played_at)
+                        COUNT(CASE WHEN b.result = 'win' THEN 1 END) AS wins,
+                        COUNT(CASE WHEN b.result = 'draw' THEN 1 END) AS draws,
+                        COUNT(CASE WHEN b.result = 'loss' THEN 1 END) AS losses,
+                        {db.sql_round('AVG(b.p_acc)', 1, backend=DB_BACKEND)} AS accuracy,
+                        {db.sql_round('AVG(b.o_acc)', 1, backend=DB_BACKEND)} AS opp_accuracy,
+                        {db.sql_round('AVG(b.d_acc)', 1, backend=DB_BACKEND)} AS acc_diff,
+                        MAX(lr.player_rating) AS rating
+                    FROM bucketed b
+                    LEFT JOIN latest_ratings lr ON lr.bucket_dt = b.bucket_dt AND lr.rn = 1
+                    GROUP BY b.bucket_dt
+                    ORDER BY b.bucket_dt
                     """,
                     params,
                 )
                 trends = cur.fetchall()
 
             # 6. Termination Breakdown (with Win Termination details like checkmated, resigned, timeout, abandoned)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
-                    result,
+                    g.result,
                     CASE
-                        WHEN result = 'win' THEN {WIN_TERM_EXPR}
-                        ELSE termination
+                        WHEN g.result = 'win' THEN {WIN_TERM_EXPR}
+                        ELSE g.termination
                     END AS termination,
                     COUNT(*) AS count
                 FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
-                GROUP BY result, 2
-                ORDER BY count DESC
+                GROUP BY 1, 2
+                ORDER BY count DESC, 1, 2
                 LIMIT 12
                 """,
                 params,
@@ -1303,88 +1308,100 @@ def _compute_insights_payload(
             terminations = cur.fetchall()
 
             # 6b. Specific Win Outcomes Breakdown (Checkmate, Resignation, Timeout, Abandonment)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     {WIN_TERM_EXPR} AS method,
                     COUNT(*) AS count
                 FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql} AND g.result = 'win'
                 GROUP BY method
-                ORDER BY count DESC
+                ORDER BY count DESC, 1
                 """,
                 params,
             )
             win_terminations = cur.fetchall()
 
             # 7. Loss Cause Attribution
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     {LOSS_CAUSE_EXPR} AS cause,
                     COUNT(*) AS count
                 FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql} AND g.result = 'loss'
                 GROUP BY cause
-                ORDER BY count DESC
+                ORDER BY count DESC, 1
                 """,
                 params,
             )
             loss_causes = cur.fetchall()
 
             # 7b. Win Cause Attribution (Opponent Blunder vs Opponent Mistake vs Outplayed vs Opponent Timeout)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     {WIN_CAUSE_EXPR} AS cause,
                     COUNT(*) AS count
                 FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql} AND g.result = 'win'
                 GROUP BY cause
-                ORDER BY count DESC
+                ORDER BY count DESC, 1
                 """,
                 params,
             )
             win_causes = cur.fetchall()
 
             # 7c. Game Dynamics / Narrative Arc Breakdown
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     {GAME_FLOW_EXPR} AS flow,
                     COUNT(*) AS count,
-                    COUNT(*) FILTER (WHERE g.result = 'win') AS wins,
-                    COUNT(*) FILTER (WHERE g.result = 'draw') AS draws,
-                    COUNT(*) FILTER (WHERE g.result = 'loss') AS losses
+                    COUNT(CASE WHEN g.result = 'win' THEN 1 END) AS wins,
+                    COUNT(CASE WHEN g.result = 'draw' THEN 1 END) AS draws,
+                    COUNT(CASE WHEN g.result = 'loss' THEN 1 END) AS losses
                 FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql} AND {GAME_FLOW_EXPR} != 'unanalyzed'
                 GROUP BY flow
-                ORDER BY count DESC
+                ORDER BY count DESC, 1
                 """,
                 params,
             )
             game_flows = cur.fetchall()
 
             # 8. Common Mistakes & Blunders in the Opening Phase grouped by Opening Family (with variant drill-down)
-            cur.execute(
+            move_num_expr = db.sql_int_cast("CEIL(m.ply / 2.0)", backend=DB_BACKEND)
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     g.player_color,
                     g.eco_code,
                     g.opening_name,
-                    CEIL(m.ply / 2.0)::int AS move_num,
+                    {move_num_expr} AS move_num,
                     m.move_san,
                     m.classification,
                     COUNT(*) AS occurrences,
-                    ROUND(AVG(m.win_pct_drop)::numeric, 1) AS avg_win_drop,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE g.result = 'loss') / NULLIF(COUNT(*), 0), 1) AS loss_pct
+                    {db.sql_round('AVG(m.win_pct_drop)', 1, backend=DB_BACKEND)} AS avg_win_drop,
+                    ROUND(100.0 * COUNT(CASE WHEN g.result = 'loss' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS loss_pct
                 FROM moves m
                 JOIN games g ON g.game_id = m.game_id
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                   AND m.is_player = TRUE
                   AND m.phase = 'opening'
                   AND m.classification IN ('inaccuracy', 'mistake', 'blunder')
-                GROUP BY g.player_color, g.eco_code, g.opening_name, CEIL(m.ply / 2.0)::int, m.move_san, m.classification
+                GROUP BY g.player_color, g.eco_code, g.opening_name, {move_num_expr}, m.move_san, m.classification
+                ORDER BY occurrences DESC, g.player_color, g.eco_code, g.opening_name, move_num, m.move_san, m.classification
                 """,
                 params,
             )
@@ -1443,12 +1460,13 @@ def _compute_insights_payload(
             opening_mistakes = opening_mistakes[:15]
 
             # 9. Accuracy Differential Distribution (Buckets)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     bucket,
                     COUNT(*) AS games,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct
                 FROM (
                     SELECT
                         g.result,
@@ -1467,6 +1485,7 @@ def _compute_insights_payload(
                             WHEN {diff_expr} > 10 THEN 5
                         END AS sort_order
                     FROM games g
+                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql} AND {diff_expr} IS NOT NULL
                 ) sub
                 GROUP BY bucket, sort_order
@@ -1478,16 +1497,17 @@ def _compute_insights_payload(
 
             # 10. 10% Accuracy Bucket Distributions (My Accuracy & Opponent Accuracy)
             def fetch_10pct_acc_buckets(acc_expr: str):
-                cur.execute(
+                db.execute(
+                    cur,
                     f"""
                     SELECT
                         bucket,
                         filter_key,
                         COUNT(*) AS games,
-                        COUNT(*) FILTER (WHERE result = 'win') AS wins,
-                        COUNT(*) FILTER (WHERE result = 'draw') AS draws,
-                        COUNT(*) FILTER (WHERE result = 'loss') AS losses,
-                        ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct
+                        COUNT(CASE WHEN result = 'win' THEN 1 END) AS wins,
+                        COUNT(CASE WHEN result = 'draw' THEN 1 END) AS draws,
+                        COUNT(CASE WHEN result = 'loss' THEN 1 END) AS losses,
+                        ROUND(100.0 * COUNT(CASE WHEN result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct
                     FROM (
                         SELECT
                             g.result,
@@ -1516,6 +1536,7 @@ def _compute_insights_payload(
                                 WHEN {acc_expr} >= 90 THEN 6
                             END AS sort_order
                         FROM games g
+                        LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                         WHERE {where_sql} AND {acc_expr} IS NOT NULL
                     ) sub
                     GROUP BY bucket, filter_key, sort_order
@@ -1529,19 +1550,20 @@ def _compute_insights_payload(
             opp_acc_dist = fetch_10pct_acc_buckets(OPP_ACC_EXPR)
 
             # 11. Game Length / Move Count Bucket Distribution (<20, 20-29, 30-39, 40-49, 50-59, 60+)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     bucket,
                     filter_key,
                     COUNT(*) AS games,
-                    COUNT(*) FILTER (WHERE result = 'win') AS wins,
-                    COUNT(*) FILTER (WHERE result = 'draw') AS draws,
-                    COUNT(*) FILTER (WHERE result = 'loss') AS losses,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'draw') / NULLIF(COUNT(*), 0), 1) AS draw_pct,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'loss') / NULLIF(COUNT(*), 0), 1) AS loss_pct,
-                    ROUND(AVG(player_acc)::numeric, 1) AS avg_accuracy
+                    COUNT(CASE WHEN result = 'win' THEN 1 END) AS wins,
+                    COUNT(CASE WHEN result = 'draw' THEN 1 END) AS draws,
+                    COUNT(CASE WHEN result = 'loss' THEN 1 END) AS losses,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'draw' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS draw_pct,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'loss' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS loss_pct,
+                    {db.sql_round('AVG(player_acc)', 1, backend=DB_BACKEND)} AS avg_accuracy
                 FROM (
                     SELECT
                         g.result,
@@ -1571,6 +1593,7 @@ def _compute_insights_payload(
                             WHEN {MOVE_COUNT_EXPR} >= 60 THEN 6
                         END AS sort_order
                     FROM games g
+                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql} AND {MOVE_COUNT_EXPR} IS NOT NULL
                 ) sub
                 GROUP BY bucket, filter_key, sort_order
@@ -1581,9 +1604,35 @@ def _compute_insights_payload(
             move_count_dist = cur.fetchall()
 
             # 12. Brilliant Sacrifice Moves in matching games
-            cur.execute(
+            brilliant_move_num_expr = db.sql_int_cast("CEIL(ply / 2.0)", backend=DB_BACKEND)
+            db.execute(
+                cur,
                 f"""
-                WITH ordered_moves AS (
+                WITH recent_candidate_games AS (
+                    SELECT
+                        g.game_id,
+                        g.played_at,
+                        g.time_class,
+                        g.player_color,
+                        g.opening_name,
+                        g.result
+                    FROM games g
+                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                    WHERE {where_sql}
+                      AND g.analyzed = TRUE
+                      AND EXISTS (
+                          SELECT 1
+                          FROM moves mc
+                          WHERE mc.game_id = g.game_id
+                            AND mc.is_player = TRUE
+                            AND mc.ply > 8
+                            AND mc.classification IN ('brilliant', 'great', 'best')
+                            AND COALESCE(mc.win_pct_drop, 0) <= 4.5
+                      )
+                    ORDER BY g.played_at DESC, g.game_id DESC
+                    LIMIT 350
+                ),
+                ordered_moves AS (
                     SELECT
                         m.game_id,
                         m.ply,
@@ -1595,26 +1644,24 @@ def _compute_insights_payload(
                         m.is_player,
                         LAG(m.eval_cp) OVER (PARTITION BY m.game_id ORDER BY m.ply) AS prev_eval_cp,
                         LEAD(m.eval_cp) OVER (PARTITION BY m.game_id ORDER BY m.ply) AS next_eval_cp,
-                        g.played_at,
-                        g.time_class,
-                        g.player_color,
-                        g.opening_name,
-                        g.result
-                    FROM moves m
-                    JOIN games g ON g.game_id = m.game_id
-                    WHERE {where_sql}
-                      AND m.is_player = TRUE
+                        cg.played_at,
+                        cg.time_class,
+                        cg.player_color,
+                        cg.opening_name,
+                        cg.result
+                    FROM recent_candidate_games cg
+                    JOIN moves m ON m.game_id = cg.game_id
                 )
                 SELECT
                     game_id,
                     ply,
-                    CEIL(ply / 2.0)::int AS move_num,
+                    {brilliant_move_num_expr} AS move_num,
                     move_san,
                     phase,
                     eval_cp,
                     prev_eval_cp,
                     next_eval_cp,
-                    ROUND(COALESCE(win_pct_drop, 0)::numeric, 1) AS win_pct_drop,
+                    {db.sql_round('COALESCE(win_pct_drop, 0)', 1, backend=DB_BACKEND)} AS win_pct_drop,
                     classification,
                     played_at,
                     time_class,
@@ -1622,10 +1669,12 @@ def _compute_insights_payload(
                     opening_name,
                     result
                 FROM ordered_moves
-                WHERE classification = 'brilliant'
-                  AND COALESCE(win_pct_drop, 0) <= 2.0
+                WHERE is_player = TRUE
+                  AND ply > 8
+                  AND classification IN ('brilliant', 'great', 'best')
+                  AND COALESCE(win_pct_drop, 0) <= 4.5
                 ORDER BY played_at DESC, ply ASC
-                LIMIT 40
+                LIMIT 600
                 """,
                 params,
             )
@@ -1633,25 +1682,49 @@ def _compute_insights_payload(
             brilliant_sacrifices = []
             if raw_brilliant_rows:
                 cand_ids = list({r["game_id"] for r in raw_brilliant_rows})
-                cur.execute(
-                    "SELECT game_id, pgn_raw FROM games WHERE game_id = ANY(%s)",
-                    (cand_ids,),
+                placeholders = ", ".join(["%s"] * len(cand_ids))
+                db.execute(
+                    cur,
+                    f"SELECT game_id, pgn_raw, opponent_rating FROM games WHERE game_id IN ({placeholders})",
+                    cand_ids,
                 )
-                pgn_by_id = {r["game_id"]: r["pgn_raw"] for r in cur.fetchall()}
+                pgn_by_id = {}
+                opp_rating_by_id = {}
+                for gr in cur.fetchall():
+                    pgn_by_id[gr["game_id"]] = gr["pgn_raw"]
+                    opp_rating_by_id[gr["game_id"]] = gr["opponent_rating"]
                 sac_cache = {gid: compute_pgn_sacrifice_plies(pgn) for gid, pgn in pgn_by_id.items()}
+                opp_name_by_id = {}
+                for gid, pgn in pgn_by_id.items():
+                    if not pgn:
+                        continue
+                    w_m = re.search(r'^\[White\s+"([^"]+)"\]', pgn, re.MULTILINE)
+                    b_m = re.search(r'^\[Black\s+"([^"]+)"\]', pgn, re.MULTILINE)
+                    opp_name_by_id[gid] = (w_m.group(1) if w_m else None, b_m.group(1) if b_m else None)
                 for r in raw_brilliant_rows:
                     sac_map = sac_cache.get(r["game_id"], {})
-                    if sac_map and not sac_map.get(int(r["ply"]), False):
+                    is_true_sac = bool(sac_map.get(int(r["ply"]), False))
+                    if not is_brilliant_sacrifice_move(
+                        is_true_sac,
+                        r.get("classification") or "",
+                        r.get("win_pct_drop") or 0.0,
+                        r.get("eval_cp"),
+                        r.get("prev_eval_cp"),
+                    ):
                         continue
+                    w_name, b_name = opp_name_by_id.get(r["game_id"], (None, None))
+                    r["opponent_username"] = b_name if r.get("player_color") == "white" else w_name
+                    r["opponent_rating"] = opp_rating_by_id.get(r["game_id"])
                     brilliant_sacrifices.append(r)
-                    if len(brilliant_sacrifices) >= 20:
+                    if len(brilliant_sacrifices) >= 100:
                         break
 
             # 13. Opening Accuracy, Book Moves Before Deviation & Who Left Book First
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
-                    ROUND(AVG(
+                    {db.sql_round('''AVG(
                         CASE
                             WHEN COALESCE(m.win_pct_drop, 0) <= 2 THEN 100.0
                             WHEN COALESCE(m.win_pct_drop, 0) <= 5 THEN 92.0
@@ -1659,9 +1732,10 @@ def _compute_insights_payload(
                             WHEN COALESCE(m.win_pct_drop, 0) <= 20 THEN 55.0
                             ELSE 25.0
                         END
-                    )::numeric, 1) AS avg_opening_move_accuracy
+                    )''', 1, backend=DB_BACKEND)} AS avg_opening_move_accuracy
                 FROM moves m
                 JOIN games g ON g.game_id = m.game_id
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                   AND m.is_player = TRUE
                   AND m.phase = 'opening'
@@ -1670,17 +1744,18 @@ def _compute_insights_payload(
             )
             op_acc_row = cur.fetchone() or {}
 
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     COALESCE(left_book_first, 'unknown') AS who_left_first,
                     COUNT(*) AS games,
-                    COUNT(*) FILTER (WHERE result = 'win') AS wins,
-                    COUNT(*) FILTER (WHERE result = 'draw') AS draws,
-                    COUNT(*) FILTER (WHERE result = 'loss') AS losses,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct,
-                    ROUND(AVG(my_book_moves)::numeric, 1) AS avg_book_moves,
-                    ROUND(AVG(player_acc)::numeric, 1) AS avg_accuracy
+                    COUNT(CASE WHEN result = 'win' THEN 1 END) AS wins,
+                    COUNT(CASE WHEN result = 'draw' THEN 1 END) AS draws,
+                    COUNT(CASE WHEN result = 'loss' THEN 1 END) AS losses,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct,
+                    {db.sql_round('AVG(my_book_moves)', 1, backend=DB_BACKEND)} AS avg_book_moves,
+                    {db.sql_round('AVG(player_acc)', 1, backend=DB_BACKEND)} AS avg_accuracy
                 FROM (
                     SELECT
                         g.result,
@@ -1688,10 +1763,11 @@ def _compute_insights_payload(
                         {MY_BOOK_MOVES_EXPR} AS my_book_moves,
                         {LEFT_BOOK_FIRST_EXPR} AS left_book_first
                     FROM games g
+                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql}
                 ) sub
-                GROUP BY COALESCE(left_book_first, 'unknown')
-                ORDER BY games DESC
+                GROUP BY who_left_first
+                ORDER BY games DESC, who_left_first
                 """,
                 params,
             )
@@ -1740,24 +1816,26 @@ def _compute_insights_payload(
     if True:
         with conn.cursor() as cur:
             # 14. Game Ending Phase Breakdown (Opening, Middlegame, Endgame)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     ep AS phase,
                     COUNT(*) AS games,
-                    COUNT(*) FILTER (WHERE result = 'win') AS wins,
-                    COUNT(*) FILTER (WHERE result = 'draw') AS draws,
-                    COUNT(*) FILTER (WHERE result = 'loss') AS losses,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'draw') / NULLIF(COUNT(*), 0), 1) AS draw_pct,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'loss') / NULLIF(COUNT(*), 0), 1) AS loss_pct,
-                    ROUND(AVG(player_acc)::numeric, 1) AS avg_accuracy
+                    COUNT(CASE WHEN result = 'win' THEN 1 END) AS wins,
+                    COUNT(CASE WHEN result = 'draw' THEN 1 END) AS draws,
+                    COUNT(CASE WHEN result = 'loss' THEN 1 END) AS losses,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'draw' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS draw_pct,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'loss' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS loss_pct,
+                    {db.sql_round('AVG(player_acc)', 1, backend=DB_BACKEND)} AS avg_accuracy
                 FROM (
                     SELECT
                         g.result,
                         {p_acc_expr} AS player_acc,
                         {END_PHASE_EXPR} AS ep
                     FROM games g
+                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql}
                 ) sub
                 WHERE ep IS NOT NULL
@@ -1774,24 +1852,26 @@ def _compute_insights_payload(
             end_phase_dist = cur.fetchall()
 
             # 15. Endgame Entry Evaluation State (Winning >= +1.0, Level -1.0 to +1.0, Behind <= -1.0)
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     eg_state AS state,
                     COUNT(*) AS games,
-                    COUNT(*) FILTER (WHERE result = 'win') AS wins,
-                    COUNT(*) FILTER (WHERE result = 'draw') AS draws,
-                    COUNT(*) FILTER (WHERE result = 'loss') AS losses,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'draw') / NULLIF(COUNT(*), 0), 1) AS draw_pct,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'loss') / NULLIF(COUNT(*), 0), 1) AS loss_pct,
-                    ROUND(AVG(player_acc)::numeric, 1) AS avg_accuracy
+                    COUNT(CASE WHEN result = 'win' THEN 1 END) AS wins,
+                    COUNT(CASE WHEN result = 'draw' THEN 1 END) AS draws,
+                    COUNT(CASE WHEN result = 'loss' THEN 1 END) AS losses,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'draw' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS draw_pct,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'loss' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS loss_pct,
+                    {db.sql_round('AVG(player_acc)', 1, backend=DB_BACKEND)} AS avg_accuracy
                 FROM (
                     SELECT
                         g.result,
                         {p_acc_expr} AS player_acc,
                         {ENDGAME_ENTRY_EXPR} AS eg_state
                     FROM games g
+                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql}
                 ) sub
                 WHERE eg_state IN ('winning', 'level', 'behind')
@@ -1808,25 +1888,34 @@ def _compute_insights_payload(
             endgame_entry_dist = cur.fetchall()
 
             # 16. Win / Draw / Loss Rate by Opponent Rating Bucket (in 100s)
-            cur.execute(
+            floor_expr = db.sql_int_cast("FLOOR(g.opponent_rating / 100.0)", backend=DB_BACKEND)
+            bucket_label_expr = db.sql_concat(
+                db.sql_text_cast("bucket_floor", backend=DB_BACKEND),
+                "'–'",
+                db.sql_text_cast("bucket_floor + 99", backend=DB_BACKEND),
+                backend=DB_BACKEND,
+            )
+            db.execute(
+                cur,
                 f"""
                 SELECT
-                    bucket_floor::text AS filter_key,
-                    (bucket_floor::text || '–' || (bucket_floor + 99)::text) AS bucket,
+                    {db.sql_text_cast('bucket_floor', backend=DB_BACKEND)} AS filter_key,
+                    {bucket_label_expr} AS bucket,
                     COUNT(*) AS games,
-                    COUNT(*) FILTER (WHERE result = 'win') AS wins,
-                    COUNT(*) FILTER (WHERE result = 'draw') AS draws,
-                    COUNT(*) FILTER (WHERE result = 'loss') AS losses,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'win') / NULLIF(COUNT(*), 0), 1) AS win_pct,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'draw') / NULLIF(COUNT(*), 0), 1) AS draw_pct,
-                    ROUND(100.0 * COUNT(*) FILTER (WHERE result = 'loss') / NULLIF(COUNT(*), 0), 1) AS loss_pct,
-                    ROUND(AVG(player_acc)::numeric, 1) AS avg_accuracy
+                    COUNT(CASE WHEN result = 'win' THEN 1 END) AS wins,
+                    COUNT(CASE WHEN result = 'draw' THEN 1 END) AS draws,
+                    COUNT(CASE WHEN result = 'loss' THEN 1 END) AS losses,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'win' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS win_pct,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'draw' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS draw_pct,
+                    ROUND(100.0 * COUNT(CASE WHEN result = 'loss' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS loss_pct,
+                    {db.sql_round('AVG(player_acc)', 1, backend=DB_BACKEND)} AS avg_accuracy
                 FROM (
                     SELECT
                         g.result,
                         {p_acc_expr} AS player_acc,
-                        (FLOOR(g.opponent_rating / 100.0)::int * 100) AS bucket_floor
+                        ({floor_expr} * 100) AS bucket_floor
                     FROM games g
+                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql}
                       AND g.opponent_rating IS NOT NULL
                 ) sub
@@ -1890,34 +1979,39 @@ def get_insights(
     opp_rating_bucket: Optional[str] = Query("all"),
     trend_granularity: Optional[str] = Query("auto"),
 ):
-    with psycopg.connect(DB_DSN, row_factory=dict_row) as conn:
-        return _compute_insights_payload(
-            conn,
-            time_class,
-            color,
-            days,
-            start_date,
-            end_date,
-            eco_code,
-            opening_family,
-            opening_name,
-            my_acc_bucket,
-            opp_acc_bucket,
-            acc_diff_bucket,
-            loss_cause,
-            win_cause,
-            win_termination,
-            game_flow,
-            move_bucket,
-            accuracy_scale,
-            mistake_move_num,
-            mistake_move_san,
-            mistake_classification,
-            end_phase,
-            endgame_entry,
-            opp_rating_bucket,
-            trend_granularity,
-        )
+    try:
+        with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+            return _compute_insights_payload(
+                conn,
+                time_class,
+                color,
+                days,
+                start_date,
+                end_date,
+                eco_code,
+                opening_family,
+                opening_name,
+                my_acc_bucket,
+                opp_acc_bucket,
+                acc_diff_bucket,
+                loss_cause,
+                win_cause,
+                win_termination,
+                game_flow,
+                move_bucket,
+                accuracy_scale,
+                mistake_move_num,
+                mistake_move_san,
+                mistake_classification,
+                end_phase,
+                endgame_entry,
+                opp_rating_bucket,
+                trend_granularity,
+            )
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/games")
@@ -1981,16 +2075,30 @@ def list_games(
         where_sql += " AND g.result = %s"
         params.append(result)
     if search:
-        where_sql += " AND (g.opening_name ILIKE %s OR g.eco_code ILIKE %s OR g.game_id ILIKE %s)"
+        where_sql += (
+            f" AND ({db.sql_ilike('g.opening_name', '%s', backend=DB_BACKEND)}"
+            f" OR {db.sql_ilike('g.eco_code', '%s', backend=DB_BACKEND)}"
+            f" OR {db.sql_ilike('g.game_id', '%s', backend=DB_BACKEND)})"
+        )
         like_term = f"%{search}%"
         params.extend([like_term, like_term, like_term])
 
-    with psycopg.connect(DB_DSN, row_factory=dict_row) as conn:
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT COUNT(*) AS total FROM games g WHERE {where_sql}", params)
+            db.execute(
+                cur,
+                f"""
+                SELECT COUNT(*) AS total
+                FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                WHERE {where_sql}
+                """,
+                params,
+            )
             total = cur.fetchone()["total"]
 
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     g.game_id,
@@ -2011,28 +2119,32 @@ def list_games(
                     {ENDGAME_ENTRY_EXPR} AS endgame_entry_state,
                     g.eco_code,
                     g.opening_name,
-                    ROUND({p_acc_expr}::numeric, 1) AS accuracy,
-                    ROUND({o_acc_expr}::numeric, 1) AS opp_accuracy,
-                    ROUND({diff_expr}::numeric, 1) AS acc_diff,
-                    ROUND(({PLAYER_CHESSCOM_EXPR})::numeric, 1) AS chesscom_accuracy,
-                    ROUND(({PLAYER_LICHESS_EXPR})::numeric, 1) AS lichess_accuracy,
-                    ROUND(({OPP_CHESSCOM_EXPR})::numeric, 1) AS opp_chesscom_accuracy,
-                    ROUND(({OPP_LICHESS_EXPR})::numeric, 1) AS opp_lichess_accuracy,
-                    ROUND((({PLAYER_CHESSCOM_EXPR}) - ({OPP_CHESSCOM_EXPR}))::numeric, 1) AS chesscom_acc_diff,
-                    ROUND((({PLAYER_LICHESS_EXPR}) - ({OPP_LICHESS_EXPR}))::numeric, 1) AS lichess_acc_diff,
+                    {db.sql_round(p_acc_expr, 1, backend=DB_BACKEND)} AS accuracy,
+                    {db.sql_round(o_acc_expr, 1, backend=DB_BACKEND)} AS opp_accuracy,
+                    {db.sql_round(diff_expr, 1, backend=DB_BACKEND)} AS acc_diff,
+                    {db.sql_round(PLAYER_CHESSCOM_EXPR, 1, backend=DB_BACKEND)} AS chesscom_accuracy,
+                    {db.sql_round(PLAYER_LICHESS_EXPR, 1, backend=DB_BACKEND)} AS lichess_accuracy,
+                    {db.sql_round(OPP_CHESSCOM_EXPR, 1, backend=DB_BACKEND)} AS opp_chesscom_accuracy,
+                    {db.sql_round(OPP_LICHESS_EXPR, 1, backend=DB_BACKEND)} AS opp_lichess_accuracy,
+                    {db.sql_round(f'({PLAYER_CHESSCOM_EXPR}) - ({OPP_CHESSCOM_EXPR})', 1, backend=DB_BACKEND)} AS chesscom_acc_diff,
+                    {db.sql_round(f'({PLAYER_LICHESS_EXPR}) - ({OPP_LICHESS_EXPR})', 1, backend=DB_BACKEND)} AS lichess_acc_diff,
                     g.api_accuracy IS NOT NULL AS has_official_chesscom_acc,
                     {MOVE_COUNT_EXPR} AS total_moves,
                     {MY_BOOK_MOVES_EXPR} AS my_book_moves,
                     {LEFT_BOOK_FIRST_EXPR} AS left_book_first,
                     g.analyzed
                 FROM games g
+                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
-                ORDER BY g.played_at DESC
+                ORDER BY g.played_at DESC, g.game_id DESC
                 LIMIT %s OFFSET %s
                 """,
                 [*params, limit, offset],
             )
             games = cur.fetchall()
+            for g in games:
+                g["has_official_chesscom_acc"] = bool(g.get("has_official_chesscom_acc"))
+                g["analyzed"] = bool(g.get("analyzed"))
 
     return {"total": total, "games": games}
 
@@ -2040,9 +2152,11 @@ def list_games(
 @app.get("/api/games/{game_id}")
 def get_game_detail(game_id: str):
     diff_expr = ACC_DIFF_EXPR
-    with psycopg.connect(DB_DSN, row_factory=dict_row) as conn:
+    single_game_stats_sql = build_game_move_stats_sql("%s")
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
         with conn.cursor() as cur:
-            cur.execute(
+            db.execute(
+                cur,
                 f"""
                 SELECT
                     g.game_id,
@@ -2061,40 +2175,44 @@ def get_game_detail(game_id: str):
                     {GAME_FLOW_EXPR} AS game_flow,
                     g.eco_code,
                     g.opening_name,
-                    ROUND(g.api_accuracy::numeric, 1) AS api_accuracy,
-                    ROUND(g.computed_accuracy::numeric, 1) AS computed_accuracy,
-                    ROUND(g.opp_api_accuracy::numeric, 1) AS opp_api_accuracy,
-                    ROUND(g.opp_computed_accuracy::numeric, 1) AS opp_computed_accuracy,
-                    ROUND(({PLAYER_CHESSCOM_EXPR})::numeric, 1) AS chesscom_accuracy,
-                    ROUND(({PLAYER_LICHESS_EXPR})::numeric, 1) AS lichess_accuracy,
-                    ROUND(({OPP_CHESSCOM_EXPR})::numeric, 1) AS opp_chesscom_accuracy,
-                    ROUND(({OPP_LICHESS_EXPR})::numeric, 1) AS opp_lichess_accuracy,
-                    ROUND((({PLAYER_CHESSCOM_EXPR}) - ({OPP_CHESSCOM_EXPR}))::numeric, 1) AS chesscom_acc_diff,
-                    ROUND((({PLAYER_LICHESS_EXPR}) - ({OPP_LICHESS_EXPR}))::numeric, 1) AS lichess_acc_diff,
+                    {db.sql_round('g.api_accuracy', 1, backend=DB_BACKEND)} AS api_accuracy,
+                    {db.sql_round('g.computed_accuracy', 1, backend=DB_BACKEND)} AS computed_accuracy,
+                    {db.sql_round('g.opp_api_accuracy', 1, backend=DB_BACKEND)} AS opp_api_accuracy,
+                    {db.sql_round('g.opp_computed_accuracy', 1, backend=DB_BACKEND)} AS opp_computed_accuracy,
+                    {db.sql_round(PLAYER_CHESSCOM_EXPR, 1, backend=DB_BACKEND)} AS chesscom_accuracy,
+                    {db.sql_round(PLAYER_LICHESS_EXPR, 1, backend=DB_BACKEND)} AS lichess_accuracy,
+                    {db.sql_round(OPP_CHESSCOM_EXPR, 1, backend=DB_BACKEND)} AS opp_chesscom_accuracy,
+                    {db.sql_round(OPP_LICHESS_EXPR, 1, backend=DB_BACKEND)} AS opp_lichess_accuracy,
+                    {db.sql_round(f'({PLAYER_CHESSCOM_EXPR}) - ({OPP_CHESSCOM_EXPR})', 1, backend=DB_BACKEND)} AS chesscom_acc_diff,
+                    {db.sql_round(f'({PLAYER_LICHESS_EXPR}) - ({OPP_LICHESS_EXPR})', 1, backend=DB_BACKEND)} AS lichess_acc_diff,
                     g.api_accuracy IS NOT NULL AS has_official_chesscom_acc,
-                    ROUND({diff_expr}::numeric, 1) AS acc_diff,
+                    {db.sql_round(diff_expr, 1, backend=DB_BACKEND)} AS acc_diff,
                     {MOVE_COUNT_EXPR} AS total_moves,
                     g.pgn_raw,
                     g.analyzed
                 FROM games g
+                LEFT JOIN ({single_game_stats_sql}) gms ON gms.game_id = g.game_id
                 WHERE g.game_id = %s
                 """,
-                (game_id,),
+                (game_id, game_id),
             )
             game = cur.fetchone()
             if not game:
                 raise HTTPException(status_code=404, detail="Game not found")
+            game["has_official_chesscom_acc"] = bool(game.get("has_official_chesscom_acc"))
+            game["analyzed"] = bool(game.get("analyzed"))
 
-            cur.execute(
-                """
+            db.execute(
+                cur,
+                f"""
                 SELECT
                     ply,
                     move_san,
                     phase,
                     eval_cp,
-                    ROUND(win_pct_drop::numeric, 1) AS win_pct_drop,
+                    {db.sql_round('win_pct_drop', 1, backend=DB_BACKEND)} AS win_pct_drop,
                     classification,
-                    ROUND(time_spent_sec::numeric, 1) AS time_spent_sec,
+                    {db.sql_round('time_spent_sec', 1, backend=DB_BACKEND)} AS time_spent_sec,
                     is_player
                 FROM moves
                 WHERE game_id = %s
@@ -2103,10 +2221,13 @@ def get_game_detail(game_id: str):
                 (game_id,),
             )
             moves = cur.fetchall()
+            for mv in moves:
+                if mv.get("is_player") is not None:
+                    mv["is_player"] = bool(mv["is_player"])
 
     # If a legacy analyzed game only has player moves stored, synthesize opponent move
     # classifications from the eval_cp change before the player's next move so flags appear immediately
-    has_opp_moves = any(m.get("is_player") is False for m in moves)
+    has_opp_moves = any(m.get("is_player") in (False, 0) for m in moves)
     if moves and not has_opp_moves:
         import math
 
@@ -2156,7 +2277,7 @@ def get_game_detail(game_id: str):
         is_true_sac = sac_by_ply.get(ply_num, False)
         prev_cp = moves[idx - 1].get("eval_cp") if idx > 0 else None
         # Note: eval_cp in moves table is stored from player's POV; convert to mover's POV if opponent move
-        is_player_mv = mv.get("is_player") is not False
+        is_player_mv = mv.get("is_player") not in (False, 0)
         raw_eval = mv.get("eval_cp")
         raw_prev = prev_cp
         mover_eval = raw_eval if is_player_mv else (-raw_eval if raw_eval is not None else None)
@@ -2178,3 +2299,23 @@ def get_game_detail(game_id: str):
                 mv["classification"] = "best"
 
     return {"game": game, "moves": moves}
+
+
+# ------------------------------------------------------------------------------
+# Single-service deployment: serve the built React app (Dockerfile.app sets STATIC_DIR).
+# Registered last so every /api route above takes precedence.
+# ------------------------------------------------------------------------------
+STATIC_DIR = os.getenv("STATIC_DIR", "").strip()
+if STATIC_DIR and os.path.isdir(STATIC_DIR):
+    _static_root = os.path.realpath(STATIC_DIR)
+    if os.path.isdir(os.path.join(_static_root, "assets")):
+        app.mount("/assets", StaticFiles(directory=os.path.join(_static_root, "assets")), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = os.path.realpath(os.path.join(_static_root, full_path))
+        if full_path and candidate.startswith(_static_root + os.sep) and os.path.isfile(candidate):
+            return FileResponse(candidate)
+        return FileResponse(os.path.join(_static_root, "index.html"))
