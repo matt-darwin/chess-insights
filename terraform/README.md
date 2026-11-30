@@ -141,6 +141,10 @@ IAP's default sign-in uses a Google-managed OAuth client that **only admits acco
 
 `deploy.sh` applies this client to IAP on every run (`gcloud iap settings set`). You can do this step after the first deploy: just re-run `./deploy.sh`.
 
+**Optional: publish the app instead of maintaining test users.** While the app is in *Testing*, every person must also be added as a test user (max 100), the console may refuse some accounts, and sign-ins can expire after 7 days. Publishing removes the test-user list. Access is still limited to `iap_members` by IAP, and an app using only the default sign-in scopes needs no Google verification. To publish:
+1. **Branding:** fill in the app name, support email, **homepage** (e.g. `https://github.com/<you>/chess-insights`) and **privacy policy** (e.g. `https://github.com/<you>/chess-insights/blob/main/PRIVACY.md`), and add their domain (`github.com`) under **Authorized domains**.
+2. **Audience → Publish app → Confirm.**
+
 ---
 
 ## 7. Deploy
