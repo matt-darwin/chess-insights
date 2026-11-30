@@ -17,10 +17,11 @@ Run it locally with Docker (on **PostgreSQL** or **SingleStore**), or deploy it 
 4. [Loading & Analyzing Games](#loading--analyzing-games)
 5. [Using the Dashboard](#using-the-dashboard)
 6. [Configuration Reference](#configuration-reference)
-7. [Architecture & Repository Layout](#architecture--repository-layout)
-8. [REST API Reference](#rest-api-reference)
-9. [Upgrading & Maintenance](#upgrading--maintenance)
-10. [Troubleshooting](#troubleshooting)
+7. [Privacy](#privacy)
+8. [Architecture & Repository Layout](#architecture--repository-layout)
+9. [REST API Reference](#rest-api-reference)
+10. [Upgrading & Maintenance](#upgrading--maintenance)
+11. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -296,6 +297,12 @@ Set in `.env` (or the file passed with `--env-file`). On Google Cloud, Terraform
 | `AUTH_MODE` | `none` | `iap` on Cloud Run: every request must carry a valid IAP JWT for `IAP_AUDIENCE`; only `ADMIN_EMAILS` (comma-separated) may start runs. |
 | `JOB_RUNNER` | `queue` | `queue` (local `jobs` service) or `cloudrun` (starts the Cloud Run job named by `WORKER_JOB`). |
 | `STALE_RUN_MINUTES` | `20` | A running run with no progress for this long is marked failed. |
+
+---
+
+## Privacy
+
+See [PRIVACY.md](PRIVACY.md) for what the cloud deployment stores about people who sign in (in short: your Google email, only for access control and run history).
 
 ---
 
