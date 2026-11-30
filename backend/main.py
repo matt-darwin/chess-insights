@@ -6,11 +6,12 @@ import threading
 from typing import Optional
 import chess
 import chess.pgn
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from dotenv import load_dotenv
 
 try:
@@ -29,6 +30,9 @@ DB_BACKEND = db.get_backend()
 DB_DSN = db.get_dsn(backend=DB_BACKEND)
 
 app = FastAPI(title="Chess Insights API")
+
+# Insights payloads are large (all opening families + variants): compress them.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1138,6 +1142,8 @@ def _compute_insights_payload(
                     "draws": int(row["draws"] or 0),
                     "losses": int(row["losses"] or 0),
                     "win_pct": float(row["win_pct"] or 0.0),
+                    "draw_pct": round(100.0 * int(row["draws"] or 0) / g_cnt, 1) if g_cnt else 0.0,
+                    "loss_pct": round(100.0 * int(row["losses"] or 0) / g_cnt, 1) if g_cnt else 0.0,
                 }
                 for mf in metric_fields:
                     val = row.get(mf)
@@ -1155,6 +1161,8 @@ def _compute_insights_payload(
             for agg in family_agg_map.values():
                 tot_g = agg["games"] or 1
                 agg["win_pct"] = round(100.0 * agg["wins"] / tot_g, 1)
+                agg["draw_pct"] = round(100.0 * agg["draws"] / tot_g, 1)
+                agg["loss_pct"] = round(100.0 * agg["losses"] / tot_g, 1)
                 for mf in metric_fields:
                     n_cnt = agg.pop(f"_n_{mf}")
                     w_sum = agg.pop(f"_w_{mf}")
@@ -1162,8 +1170,8 @@ def _compute_insights_payload(
                 agg["variants"].sort(key=lambda v: (-v["games"], v["opening_name"]))
                 openings.append(agg)
 
+            # All families (no top-N cap); the dashboard sorts client-side by any column.
             openings.sort(key=lambda x: (-x["games"], x["opening_family"]))
-            openings = openings[:15]
 
             # 4. Move Quality by Game Phase (My Moves vs Opponent Moves)
             db.execute(
@@ -2025,8 +2033,7 @@ def _pct(part, whole) -> Optional[float]:
     return round(100.0 * part / whole, 1) if whole else None
 
 
-@app.get("/api/time-insights")
-def get_time_insights(
+def time_filter_scope(
     time_class: Optional[str] = Query("all"),
     color: Optional[str] = Query("all"),
     days: Optional[int] = Query(0),
@@ -2050,13 +2057,8 @@ def get_time_insights(
     end_phase: Optional[str] = Query("all"),
     endgame_entry: Optional[str] = Query("all"),
     opp_rating_bucket: Optional[str] = Query("all"),
-    pressure_seconds: int = Query(20, ge=1, le=600),
-):
-    """Time-management analytics: move times, time per move quality, and time-pressure errors.
-
-    Daily games are excluded. "Clock left" is the clock *before* the move
-    (clock_sec after the move + time spent). Book plies (<= 8) are excluded from quality stats.
-    """
+) -> dict:
+    """Dashboard filters -> FROM/WHERE for move-level time queries (daily games excluded)."""
     where_sql, params = build_filters(
         time_class, color, days, start_date, end_date, eco_code, opening_family, opening_name,
         my_acc_bucket, opp_acc_bucket, acc_diff_bucket, loss_cause, win_cause, win_termination,
@@ -2064,10 +2066,36 @@ def get_time_insights(
         mistake_classification, end_phase, endgame_entry, opp_rating_bucket,
     )
     gms_join = f" LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id" if "gms." in where_sql else ""
-    from_sql = f"moves m JOIN games g ON g.game_id = m.game_id{gms_join}"
     base_where = f"({where_sql}) AND g.time_class <> 'daily' AND m.time_spent_sec IS NOT NULL"
-    eval_where = f"{base_where} AND m.ply > 8"
-    clock_before = "(m.clock_sec + m.time_spent_sec)"
+    return {
+        "from_sql": f"moves m JOIN games g ON g.game_id = m.game_id{gms_join}",
+        "base_where": base_where,
+        "eval_where": f"{base_where} AND m.ply > 8",  # book plies are not engine-evaluated
+        "params": list(params),
+    }
+
+
+# Clock left on the game clock *before* the move = clock after the move + time spent on it.
+CLOCK_BEFORE_SQL = "(m.clock_sec + m.time_spent_sec)"
+THINK_BUCKET_SQL = """CASE WHEN m.time_spent_sec < 2 THEN 0 WHEN m.time_spent_sec < 5 THEN 1
+                          WHEN m.time_spent_sec < 10 THEN 2 WHEN m.time_spent_sec < 20 THEN 3
+                          WHEN m.time_spent_sec < 60 THEN 4 ELSE 5 END"""
+
+
+@app.get("/api/time-insights")
+def get_time_insights(
+    scope: dict = Depends(time_filter_scope),
+    pressure_seconds: int = Query(20, ge=1, le=600),
+):
+    """Time-management analytics: move times, time per move quality, and errors vs the clock.
+
+    Daily games are excluded. Time pressure = under `pressure_seconds` left on the game
+    clock before the move. Book plies (<= 8) are excluded from quality stats.
+    """
+    from_sql, base_where, eval_where, params = (
+        scope["from_sql"], scope["base_where"], scope["eval_where"], scope["params"]
+    )
+    clock_before = CLOCK_BEFORE_SQL
     move_num = db.sql_int_cast("CEIL(m.ply / 2.0)", backend=DB_BACKEND)
     rnd = lambda e: db.sql_round(e, 1, backend=DB_BACKEND)  # noqa: E731
     errors_sql = "('mistake', 'miss', 'blunder')"
@@ -2146,10 +2174,8 @@ def get_time_insights(
                 })
 
             # 4. Blunder rate by thinking time (player)
-            t = "m.time_spent_sec"
             db.execute(cur, f"""
-                SELECT CASE WHEN {t} < 2 THEN 0 WHEN {t} < 5 THEN 1 WHEN {t} < 10 THEN 2
-                            WHEN {t} < 20 THEN 3 WHEN {t} < 60 THEN 4 ELSE 5 END AS bucket,
+                SELECT {THINK_BUCKET_SQL} AS bucket,
                        COUNT(*) AS moves,
                        COUNT(CASE WHEN m.classification = 'blunder' THEN 1 END) AS blunders,
                        COUNT(CASE WHEN m.classification IN {errors_sql} THEN 1 END) AS errors
@@ -2162,13 +2188,14 @@ def get_time_insights(
                 {
                     "bucket": label,
                     "moves": int(think_raw[k]["moves"]) if k in think_raw else 0,
+                    "blunders": int(think_raw[k]["blunders"]) if k in think_raw else 0,
                     "blunder_rate": _pct(int(think_raw[k]["blunders"]), int(think_raw[k]["moves"])) if k in think_raw else None,
                     "error_rate": _pct(int(think_raw[k]["errors"]), int(think_raw[k]["moves"])) if k in think_raw else None,
                 }
                 for k, label in THINK_BUCKETS
             ]
 
-            # 5. Time-pressure summary (player) and most recent time-pressure blunders
+            # 5. Time-pressure summary (player): moves / blunders with little time on the clock
             db.execute(cur, f"""
                 SELECT COUNT(*) AS moves,
                        COUNT(CASE WHEN m.classification = 'blunder' THEN 1 END) AS blunders,
@@ -2181,22 +2208,6 @@ def get_time_insights(
             """, [pressure_seconds, pressure_seconds, pressure_seconds] + list(params))
             pr = cur.fetchone() or {}
 
-            db.execute(cur, f"""
-                SELECT g.game_id, g.played_at, g.time_class, g.time_control, g.result,
-                       g.opponent_rating, {move_num} AS move_num, m.ply, m.move_san,
-                       {rnd(clock_before)} AS clock_left, {rnd("m.time_spent_sec")} AS time_spent,
-                       {rnd("m.win_pct_drop")} AS win_pct_drop
-                FROM {from_sql}
-                WHERE {eval_where} AND m.is_player = TRUE AND m.clock_sec IS NOT NULL
-                  AND m.classification = 'blunder' AND {clock_before} < %s
-                ORDER BY g.played_at DESC, g.game_id DESC, m.ply DESC
-                LIMIT 15
-            """, list(params) + [pressure_seconds])
-            recent_pressure_blunders = [
-                {**r, "move_num": int(r["move_num"]), "clock_left": _num(r["clock_left"]),
-                 "time_spent": _num(r["time_spent"]), "win_pct_drop": _num(r["win_pct_drop"])}
-                for r in cur.fetchall()
-            ]
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -2230,7 +2241,78 @@ def get_time_insights(
         "by_classification": by_classification,
         "by_clock_left": by_clock,
         "by_think_time": by_think_time,
-        "recent_pressure_blunders": recent_pressure_blunders,
+    }
+
+
+BLUNDER_SORTS = {
+    "recent": "g.played_at DESC, g.game_id DESC, m.ply DESC",
+    "think": "m.time_spent_sec DESC, g.played_at DESC, g.game_id DESC, m.ply DESC",
+    "drop": "m.win_pct_drop DESC, g.played_at DESC, g.game_id DESC, m.ply DESC",
+}
+
+
+@app.get("/api/time-insights/blunders")
+def list_blunders_by_time(
+    scope: dict = Depends(time_filter_scope),
+    think_bucket: str = Query("all", pattern="^(all|[0-5])$"),
+    pressure_only: bool = Query(False),
+    pressure_seconds: int = Query(20, ge=1, le=600),
+    sort: str = Query("recent", pattern="^(recent|think|drop)$"),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    """Your blunders (all of them), with counts per thinking-time bucket and a paged list.
+
+    think_bucket: index into THINK_BUCKETS, or "all". pressure_only: only blunders made with
+    under `pressure_seconds` left on the game clock.
+    """
+    from_sql, eval_where, params = scope["from_sql"], scope["eval_where"], scope["params"]
+    where = f"{eval_where} AND m.is_player = TRUE AND m.classification = 'blunder'"
+    where_params = list(params)
+    if pressure_only:
+        where += f" AND m.clock_sec IS NOT NULL AND {CLOCK_BEFORE_SQL} < %s"
+        where_params.append(pressure_seconds)
+    move_num = db.sql_int_cast("CEIL(m.ply / 2.0)", backend=DB_BACKEND)
+    rnd = lambda e: db.sql_round(e, 1, backend=DB_BACKEND)  # noqa: E731
+    try:
+        with db.connect(dict_rows=True, backend=DB_BACKEND) as conn, conn.cursor() as cur:
+            db.execute(cur, f"""
+                SELECT {THINK_BUCKET_SQL} AS bucket, COUNT(*) AS n
+                FROM {from_sql} WHERE {where} GROUP BY 1
+            """, where_params)
+            counts = {int(r["bucket"]): int(r["n"]) for r in cur.fetchall()}
+
+            list_where, list_params = where, list(where_params)
+            if think_bucket != "all":
+                list_where += f" AND {THINK_BUCKET_SQL} = %s"
+                list_params.append(int(think_bucket))
+            db.execute(cur, f"""
+                SELECT g.game_id, g.played_at, g.time_class, g.time_control, g.result,
+                       g.opponent_rating, {move_num} AS move_num, m.ply, m.move_san,
+                       {rnd(CLOCK_BEFORE_SQL)} AS clock_left, {rnd("m.time_spent_sec")} AS time_spent,
+                       {rnd("m.win_pct_drop")} AS win_pct_drop
+                FROM {from_sql}
+                WHERE {list_where}
+                ORDER BY {BLUNDER_SORTS[sort]}
+                LIMIT %s OFFSET %s
+            """, list_params + [limit, offset])
+            rows = [
+                {**r, "move_num": int(r["move_num"]), "clock_left": _num(r["clock_left"]),
+                 "time_spent": _num(r["time_spent"]), "win_pct_drop": _num(r["win_pct_drop"])}
+                for r in cur.fetchall()
+            ]
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+    buckets = [{"key": str(k), "label": label, "count": counts.get(k, 0)} for k, label in THINK_BUCKETS]
+    total_all = sum(counts.values())
+    return {
+        "buckets": buckets,
+        "total": total_all if think_bucket == "all" else counts.get(int(think_bucket), 0),
+        "total_all": total_all,
+        "blunders": rows,
     }
 
 

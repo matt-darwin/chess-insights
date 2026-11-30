@@ -215,17 +215,17 @@ All charts and tables respond dynamically to the top filter bar—and **clicking
 * **Win/Loss Cause & Trajectory Breakdown:** Distinguishes checkmates, resignations, timeouts, abandonments, blunders, tactical collapses, and endgame conversions.
 * **Accuracy Distributions & Differential Curve:** Win rate across 10% accuracy bands and `My Acc − Opp Acc` differential buckets.
 * **Time of Day & Game Length:** Performance by UTC hour and game move count.
-* **Opening Repertoire & Mistake Explorer:** Win rates, Chess.com vs. Lichess accuracies for both sides, book-exit tracking (`Left Book First`), and recurring opening mistakes/blunders grouped by family and variant.
+* **Opening Repertoire & Mistake Explorer:** every opening family (per colour) with win, draw and loss %, colour-coded win % (green above 50%, amber 45–50%, red below 45%), Chess.com vs. Lichess accuracies for both sides, sortable by any column, a minimum-games filter (default 10, remembered per browser) so tiny samples don't dominate win % sorts, and variant drill-down; book-exit tracking (`Left Book First`); and recurring opening mistakes/blunders grouped by family and variant.
 * **Games Explorer:** Paginated, filterable game log with move counts, book depth, dual-scale accuracies, and one-click replay.
 
 ### Time Management
 A section below the openings analysis shows how you use your clock. It follows the dashboard's filters, and daily games are excluded:
-* **Summary:** average move time, average thinking time on blunders vs good moves, the share of moves played in time pressure, and blunders made in time pressure. Time pressure means under 20 s on the clock by default; choose 10, 20, 30 or 60 s.
+* **Summary:** average move time, average thinking time on blunders vs good moves, the share of moves played with little time **left on the game clock**, and blunders made then. The time-pressure threshold is under 20 s left on the clock by default; choose 10, 20, 30 or 60 s.
 * **Average Time per Move:** your time per move number against your opponents'.
 * **Thinking Time by Move Quality:** average seconds spent on brilliant, great, best, good, inaccuracy, miss, mistake and blunder moves.
 * **Blunders vs Clock Left:** blunder rate (and mistakes + misses + blunders) by time remaining before the move. Buckets under the time-pressure threshold are highlighted, and opponents are shown for comparison.
 * **Blunders vs Thinking Time:** how often a move is a blunder for each amount of thinking time.
-* **Recent Blunders Under N s:** your latest time-pressure blunders; click one to replay the game.
+* **Your Blunders by Thinking Time:** every blunder, grouped into thinking-time buckets with counts (under 2 s up to 60 s+), sortable by most recent, longest think or biggest swing, with an optional "only with under N s left on the clock" filter. Click a row to replay the game.
 
 The clock charts need per-move clock times: newly analyzed games have them, and **Data → Reclassify moves** adds them for existing games.
 
@@ -360,6 +360,7 @@ Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs) (loca
 | `GET` | `/api/games` | Paginated game list supporting all dashboard filters. |
 | `GET` | `/api/games/{game_id}` | Game metadata, PGN, accuracies and ply-by-ply evaluations. |
 | `GET` | `/api/admin/status` | Sync modes, signed-in user, admin rights, the active run and the 20 most recent runs. |
+| `GET` | `/api/time-insights/blunders` | Your blunders with per-thinking-time-bucket counts; `think_bucket` (`all`, `0`–`5`), `pressure_only`, `pressure_seconds`, `sort` (`recent` \| `think` \| `drop`), `limit`, `offset`, plus all dashboard filters. |
 | `GET` | `/api/time-insights` | Move times, time by move quality, error rates by clock left / thinking time, and recent time-pressure blunders. Accepts all dashboard filters plus `pressure_seconds` (default `20`). |
 | `POST` | `/api/admin/runs` | Start a run: `{"task": "sync", "mode": "latest" \| "full" \| "sync_only"}`, `{"task": "reclassify"}` or `{"task": "reanalyze"}`. `409` if a run is active. |
 | `POST` | `/api/admin/runs/{run_id}/cancel` | Cancel a queued run. |

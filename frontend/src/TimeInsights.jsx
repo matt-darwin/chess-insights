@@ -137,7 +137,7 @@ export default function TimeInsights({ queryString, onOpenGame }) {
           </p>
         </div>
         <label className="flex items-center gap-2 text-xs text-slate-400">
-          Time pressure = under
+          Time pressure: under
           <select
             value={pressure}
             onChange={(e) => setPressure(Number(e.target.value))}
@@ -149,7 +149,7 @@ export default function TimeInsights({ queryString, onOpenGame }) {
               </option>
             ))}
           </select>
-          left
+          left on the clock
         </label>
       </div>
 
@@ -173,19 +173,19 @@ export default function TimeInsights({ queryString, onOpenGame }) {
           />
           <Stat
             icon={<AlarmClock className="w-5 h-5 text-amber-400" />}
-            label={`Moves under ${pressure}s`}
+            label={`Moves with <${pressure}s on clock`}
             value={hasClock ? `${s.pressure_move_pct ?? 0}%` : "—"}
-            sub={hasClock ? "Share of your moves in time pressure" : "Run Reclassify moves to add clock data"}
+            sub={hasClock ? "Share of your moves played in time pressure" : "Run Reclassify moves to add clock data"}
           />
           <Stat
             icon={<AlarmClock className="w-5 h-5 text-pink-400" />}
-            label={`Blunders under ${pressure}s`}
+            label={`Blunders with <${pressure}s on clock`}
             value={hasClock ? s.pressure_blunders ?? 0 : "—"}
             sub={
               hasClock
-                ? `${s.pressure_blunder_share ?? 0}% of blunders · rate ${s.pressure_blunder_rate ?? "—"}% vs ${
+                ? `${s.pressure_blunder_share ?? 0}% of your blunders · ${s.pressure_blunder_rate ?? "—"}% of those moves vs ${
                     s.normal_blunder_rate ?? "—"
-                  }% normally`
+                  }% otherwise`
                 : "No clock data yet"
             }
           />
@@ -257,7 +257,7 @@ export default function TimeInsights({ queryString, onOpenGame }) {
                     }
                   />
                   <Legend wrapperStyle={{ fontSize: 12 }} />
-                  <Bar dataKey="my_blunder_rate" name="Your blunder rate" radius={[4, 4, 0, 0]}>
+                  <Bar dataKey="my_blunder_rate" name="Your blunder rate" fill="#ef4444" radius={[4, 4, 0, 0]}>
                     {clockRows.map((r) => (
                       <Cell key={r.bucket} fill={r.under ? "#ef4444" : "#7f1d1d"} />
                     ))}
@@ -282,7 +282,9 @@ export default function TimeInsights({ queryString, onOpenGame }) {
                 <Tooltip
                   contentStyle={TOOLTIP_STYLE}
                   formatter={(v, n, p) =>
-                    n === "Blunder rate" ? [`${v ?? "—"}% (${p.payload.moves.toLocaleString()} moves)`, n] : [`${v ?? "—"}%`, n]
+                    n === "Blunder rate"
+                      ? [`${v ?? "—"}% (${(p.payload.blunders ?? 0).toLocaleString()} of ${p.payload.moves.toLocaleString()} moves)`, n]
+                      : [`${v ?? "—"}%`, n]
                   }
                 />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
@@ -293,62 +295,192 @@ export default function TimeInsights({ queryString, onOpenGame }) {
           </Card>
         </div>
 
-        {hasClock && (
-          <Card
-            title={`Recent Blunders Under ${pressure}s`}
-            subtitle="Your latest blunders with little time left · click a row to replay the game"
-          >
-            {(data?.recent_pressure_blunders || []).length === 0 ? (
-              <p className="text-sm text-slate-500">None in this filter selection.</p>
-            ) : (
-              <div className="overflow-x-auto -mx-1">
-                <table className="w-full text-left text-xs">
-                  <thead className="text-[11px] uppercase text-slate-400 border-b border-slate-800">
-                    <tr>
-                      <th className="py-2 px-2">Date</th>
-                      <th className="py-2 px-2">Move</th>
-                      <th className="py-2 px-2 text-right">Clock left</th>
-                      <th className="py-2 px-2 text-right">Thought</th>
-                      <th className="py-2 px-2 text-right">Win % lost</th>
-                      <th className="py-2 px-2">Time control</th>
-                      <th className="py-2 px-2">Result</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/60">
-                    {data.recent_pressure_blunders.map((b) => (
-                      <tr
-                        key={`${b.game_id}-${b.ply}`}
-                        onClick={() => onOpenGame?.(b.game_id)}
-                        className="hover:bg-slate-800/70 cursor-pointer"
-                      >
-                        <td className="py-2 px-2 whitespace-nowrap text-slate-400">
-                          {new Date(b.played_at).toLocaleDateString()}
-                        </td>
-                        <td className="py-2 px-2 whitespace-nowrap font-mono text-rose-300">
-                          {b.move_num}{b.ply % 2 === 0 ? "..." : "."} {b.move_san} ??
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono text-amber-300">{fmtSec(b.clock_left)}</td>
-                        <td className="py-2 px-2 text-right font-mono text-slate-300">{fmtSec(b.time_spent)}</td>
-                        <td className="py-2 px-2 text-right font-mono text-slate-300">{b.win_pct_drop ?? "—"}%</td>
-                        <td className="py-2 px-2 whitespace-nowrap text-slate-400">
-                          {b.time_class} · {b.time_control}
-                        </td>
-                        <td
-                          className={`py-2 px-2 capitalize ${
-                            b.result === "win" ? "text-emerald-400" : b.result === "loss" ? "text-rose-400" : "text-slate-400"
-                          }`}
-                        >
-                          {b.result}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Card>
-        )}
+        <BlundersByTime
+          queryString={queryString}
+          pressure={pressure}
+          hasClock={hasClock}
+          onOpenGame={onOpenGame}
+        />
       </div>
     </section>
+  );
+}
+
+const BLUNDER_SORTS = [
+  { id: "recent", label: "Most recent" },
+  { id: "think", label: "Longest think" },
+  { id: "drop", label: "Biggest swing" },
+];
+const PAGE_SIZE = 20;
+
+// All of your blunders, split by how long you thought, with an optional time-pressure filter.
+function BlundersByTime({ queryString, pressure, hasClock, onOpenGame }) {
+  const [bucket, setBucket] = useState("all");
+  const [pressureOnly, setPressureOnly] = useState(false);
+  const [sort, setSort] = useState("recent");
+  const [offset, setOffset] = useState(0);
+  const [result, setResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  // New filters or options start from the first page.
+  useEffect(() => setOffset(0), [queryString, bucket, pressureOnly, sort, pressure]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const qs = new URLSearchParams(queryString || "");
+    qs.set("think_bucket", bucket);
+    qs.set("pressure_only", String(pressureOnly));
+    qs.set("pressure_seconds", String(pressure));
+    qs.set("sort", sort);
+    qs.set("limit", String(PAGE_SIZE));
+    qs.set("offset", String(offset));
+    setLoading(true);
+    fetch(`/api/time-insights/blunders?${qs.toString()}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((json) => !cancelled && setResult(json))
+      .catch(() => !cancelled && setResult(null))
+      .finally(() => !cancelled && setLoading(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [queryString, bucket, pressureOnly, sort, pressure, offset]);
+
+  const total = result?.total ?? 0;
+  const rows = result?.blunders || [];
+  const chip = (active) =>
+    `px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap transition cursor-pointer ${
+      active
+        ? "bg-rose-500/20 border-rose-500/50 text-rose-200"
+        : "bg-slate-800 border-slate-700 text-slate-300 hover:text-white"
+    }`;
+
+  return (
+    <Card
+      title="Your Blunders by Thinking Time"
+      subtitle="Every blunder, grouped by how long you thought before playing it · click a row to replay the game"
+    >
+      <div className="flex flex-wrap items-center gap-2 mb-3">
+        <button type="button" className={chip(bucket === "all")} onClick={() => setBucket("all")}>
+          All {result ? `(${(result.total_all ?? 0).toLocaleString()})` : ""}
+        </button>
+        {(result?.buckets || []).map((b) => (
+          <button key={b.key} type="button" className={chip(bucket === b.key)} onClick={() => setBucket(b.key)}>
+            {b.label} ({b.count.toLocaleString()})
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3 text-xs text-slate-400">
+        <label className={`flex items-center gap-2 ${hasClock ? "cursor-pointer" : "opacity-50"}`}>
+          <input
+            type="checkbox"
+            className="accent-amber-500"
+            checked={pressureOnly}
+            disabled={!hasClock}
+            onChange={(e) => setPressureOnly(e.target.checked)}
+          />
+          Only with under {pressure}s left on the clock
+        </label>
+        <label className="flex items-center gap-2">
+          Sort
+          <select
+            value={sort}
+            onChange={(e) => setSort(e.target.value)}
+            className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-slate-200 focus:outline-none"
+          >
+            {BLUNDER_SORTS.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className={`transition-opacity ${loading ? "opacity-50" : ""}`}>
+        {rows.length === 0 ? (
+          <p className="text-sm text-slate-500 py-6 text-center">No blunders match this selection.</p>
+        ) : (
+          <div className="overflow-x-auto -mx-1">
+            <table className="w-full text-left text-xs">
+              <thead className="text-[11px] uppercase text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th className="py-2 px-2">Date</th>
+                  <th className="py-2 px-2">Move</th>
+                  <th className="py-2 px-2 text-right">Thought</th>
+                  <th className="py-2 px-2 text-right">Clock left</th>
+                  <th className="py-2 px-2 text-right">Win % lost</th>
+                  <th className="py-2 px-2">Time control</th>
+                  <th className="py-2 px-2">Result</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {rows.map((b) => {
+                  const pressured = b.clock_left !== null && b.clock_left < pressure;
+                  return (
+                    <tr
+                      key={`${b.game_id}-${b.ply}`}
+                      onClick={() => onOpenGame?.(b.game_id)}
+                      className="hover:bg-slate-800/70 cursor-pointer"
+                    >
+                      <td className="py-2 px-2 whitespace-nowrap text-slate-400">
+                        {new Date(b.played_at).toLocaleDateString()}
+                      </td>
+                      <td className="py-2 px-2 whitespace-nowrap font-mono text-rose-300">
+                        {b.move_num}
+                        {b.ply % 2 === 0 ? "..." : "."} {b.move_san} ??
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono text-slate-200">{fmtSec(b.time_spent)}</td>
+                      <td
+                        className={`py-2 px-2 text-right font-mono ${pressured ? "text-amber-300 font-semibold" : "text-slate-400"}`}
+                        title={pressured ? `Under ${pressure}s left on the clock` : undefined}
+                      >
+                        {fmtSec(b.clock_left)}
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono text-slate-300">{b.win_pct_drop ?? "—"}%</td>
+                      <td className="py-2 px-2 whitespace-nowrap text-slate-400">
+                        {b.time_class} · {b.time_control}
+                      </td>
+                      <td
+                        className={`py-2 px-2 capitalize ${
+                          b.result === "win" ? "text-emerald-400" : b.result === "loss" ? "text-rose-400" : "text-slate-400"
+                        }`}
+                      >
+                        {b.result}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {total > PAGE_SIZE && (
+          <div className="flex items-center justify-between mt-3 text-xs text-slate-400">
+            <span>
+              {(offset + 1).toLocaleString()}–{Math.min(offset + PAGE_SIZE, total).toLocaleString()} of{" "}
+              {total.toLocaleString()}
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={offset === 0}
+                onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                className="px-3 py-1 rounded-lg border border-slate-700 bg-slate-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={offset + PAGE_SIZE >= total}
+                onClick={() => setOffset(offset + PAGE_SIZE)}
+                className="px-3 py-1 rounded-lg border border-slate-700 bg-slate-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </Card>
   );
 }

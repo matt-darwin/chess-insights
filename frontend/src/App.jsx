@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import GameModal from "./GameModal";
 import TimeInsights from "./TimeInsights";
+import OpeningFamiliesTable from "./OpeningFamiliesTable";
 import useChartHeight from "./useChartHeight";
 
 const DATE_PRESETS = [
@@ -195,7 +196,6 @@ export default function App() {
   const [openingHierarchy, setOpeningHierarchy] = useState([]);
   const [ratingsSummary, setRatingsSummary] = useState(null);
   const [drillTimeClass, setDrillTimeClass] = useState(null);
-  const [expandedOpeningKey, setExpandedOpeningKey] = useState(null);
   const [expandedMistakeKey, setExpandedMistakeKey] = useState(null);
   const [drillChartMode, setDrillChartMode] = useState("daily");
   const [filters, setFilters] = useState({
@@ -2642,219 +2642,8 @@ export default function App() {
           );
         })()}
 
-        {/* Row 4: Top Openings Repertoire Breakdown by Family (with Variant Drill-Down) */}
-        <ChartCard title="Top Opening Families (Click family to filter · Click Variants to drill into sub-variations)">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="text-xs uppercase text-slate-400 border-b border-slate-800">
-                <tr>
-                  <th className="py-3 px-2">Color</th>
-                  <th className="py-3 px-2">Opening Family</th>
-                  <th className="py-3 px-2 text-right">Games</th>
-                  <th className="py-3 px-2">W / D / L</th>
-                  <th className="py-3 px-2 text-right">Win %</th>
-                  <th className="py-3 px-2 text-right">My Acc</th>
-                  <th className="py-3 px-2 text-right">Opp Acc</th>
-                  <th className="py-3 px-2 text-right">Diff</th>
-                  <th className="py-3 px-2 text-right">Variants</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {openings?.map((op, idx) => {
-                  const total = op.games || 1;
-                  const wPct = (op.wins / total) * 100;
-                  const dPct = (op.draws / total) * 100;
-                  const lPct = (op.losses / total) * 100;
-                  const famName = op.opening_family;
-                  const isFamilySelected =
-                    filters.opening_family === famName && filters.opening_name === "all";
-                  const rowKey = `${famName}__${op.player_color}__${idx}`;
-                  const isExpanded = expandedOpeningKey === rowKey;
-                  const variants = op.variants || [];
-
-                  return (
-                    <React.Fragment key={rowKey}>
-                      <tr
-                        onClick={() =>
-                          setFilters({
-                            ...filters,
-                            opening_family: isFamilySelected ? "all" : famName,
-                            opening_name: "all",
-                            eco_code: "",
-                          })
-                        }
-                        className={`cursor-pointer transition ${
-                          isFamilySelected ? "bg-emerald-950/50" : "hover:bg-slate-800/50"
-                        }`}
-                      >
-                        <td className="py-2.5 px-2">
-                          <span
-                            className={`inline-block w-3.5 h-3.5 rounded-sm border ${
-                              op.player_color === "white"
-                                ? "bg-slate-100 border-slate-400"
-                                : "bg-slate-900 border-slate-500"
-                            }`}
-                            title={op.player_color}
-                          />
-                        </td>
-                        <td className="py-2.5 px-2 font-semibold text-slate-200">
-                          {famName}
-                        </td>
-                        <td className="py-2.5 px-2 text-right text-slate-300">
-                          {op.games}
-                        </td>
-                        <td className="py-2.5 px-2 w-36">
-                          <div className="flex h-2.5 rounded-full overflow-hidden bg-slate-800">
-                            <div style={{ width: `${wPct}%` }} className="bg-emerald-500" />
-                            <div style={{ width: `${dPct}%` }} className="bg-slate-400" />
-                            <div style={{ width: `${lPct}%` }} className="bg-rose-500" />
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-medium text-emerald-400">
-                          {op.win_pct}%
-                        </td>
-                        <td className="py-2.5 px-2 text-right whitespace-nowrap">
-                          <div className="font-medium text-sky-400">
-                            {op.accuracy != null ? `${op.accuracy}%` : "—"}
-                          </div>
-                          {op.chesscom_accuracy != null && op.lichess_accuracy != null && (
-                            <div className="text-[10px] font-mono text-slate-400">
-                              {filters.accuracy_scale === "lichess"
-                                ? `CAPS ${op.chesscom_accuracy}%`
-                                : `Lich ${op.lichess_accuracy}%`}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-2 text-right whitespace-nowrap">
-                          <div className="font-medium text-slate-300">
-                            {op.opp_accuracy != null ? `${op.opp_accuracy}%` : "—"}
-                          </div>
-                          {op.opp_chesscom_accuracy != null && op.opp_lichess_accuracy != null && (
-                            <div className="text-[10px] font-mono text-slate-500">
-                              {filters.accuracy_scale === "lichess"
-                                ? `CAPS ${op.opp_chesscom_accuracy}%`
-                                : `Lich ${op.opp_lichess_accuracy}%`}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-mono text-xs whitespace-nowrap">
-                          <div
-                            className={
-                              op.acc_diff == null
-                                ? "text-slate-500"
-                                : op.acc_diff >= 0
-                                ? "text-emerald-400"
-                                : "text-rose-400"
-                            }
-                          >
-                            {op.acc_diff != null
-                              ? `${op.acc_diff > 0 ? "+" : ""}${op.acc_diff}%`
-                              : "—"}
-                          </div>
-                          {op.chesscom_acc_diff != null && op.lichess_acc_diff != null && (
-                            <div className="text-[10px] text-slate-500">
-                              {filters.accuracy_scale === "lichess"
-                                ? `CAPS ${op.chesscom_acc_diff > 0 ? "+" : ""}${op.chesscom_acc_diff}%`
-                                : `Lich ${op.lichess_acc_diff > 0 ? "+" : ""}${op.lichess_acc_diff}%`}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-2 text-right">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setExpandedOpeningKey(isExpanded ? null : rowKey);
-                            }}
-                            className={`inline-flex items-center gap-1 text-xs px-2 py-1 rounded border transition cursor-pointer ${
-                              isExpanded
-                                ? "bg-emerald-600/25 border-emerald-500/50 text-emerald-300"
-                                : "bg-slate-800 border-slate-700 text-slate-300 hover:text-white"
-                            }`}
-                          >
-                            {variants.length} {isExpanded ? "▲" : "▼"}
-                          </button>
-                        </td>
-                      </tr>
-
-                      {isExpanded && variants.length > 0 && (
-                        <tr className="bg-slate-950/70">
-                          <td colSpan={9} className="px-4 py-3">
-                            <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-2">
-                              {famName} Sub-Variations ({variants.length}) · Click a variant to filter
-                            </div>
-                            <div className="divide-y divide-slate-800/70 border border-slate-800 rounded-lg overflow-hidden">
-                              {variants.map((v, vIdx) => {
-                                const isVarSelected = filters.opening_name === v.opening_name;
-                                return (
-                                  <div
-                                    key={`${v.opening_name}-${vIdx}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setFilters({
-                                        ...filters,
-                                        opening_family: famName,
-                                        opening_name: isVarSelected ? "all" : v.opening_name,
-                                        eco_code: "",
-                                      });
-                                    }}
-                                    className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs cursor-pointer transition ${
-                                      isVarSelected
-                                        ? "bg-emerald-950/60 text-emerald-300"
-                                        : "hover:bg-slate-800/60 text-slate-200"
-                                    }`}
-                                  >
-                                    <div className="flex items-center gap-2 min-w-0">
-                                      {v.eco_code && (
-                                        <span className="font-mono text-[11px] text-slate-400 shrink-0">
-                                          [{v.eco_code}]
-                                        </span>
-                                      )}
-                                      <span className="font-medium truncate">{v.opening_name}</span>
-                                    </div>
-                                    <div className="flex items-center gap-4 font-mono shrink-0">
-                                      <span className="text-slate-400">
-                                        {v.games}g ({v.wins}W/{v.draws}D/{v.losses}L)
-                                      </span>
-                                      <span className="text-emerald-400 font-semibold">
-                                        {v.win_pct}% W
-                                      </span>
-                                      <span className="text-sky-400" title="My Accuracy (Chess.com CAPS / Lichess)">
-                                        You {v.chesscom_accuracy ?? v.accuracy ?? "—"}%
-                                        {v.lichess_accuracy != null ? ` (L:${v.lichess_accuracy}%)` : ""}
-                                      </span>
-                                      <span className="text-slate-400" title="Opponent Accuracy (Chess.com CAPS / Lichess)">
-                                        Opp {v.opp_chesscom_accuracy ?? v.opp_accuracy ?? "—"}%
-                                        {v.opp_lichess_accuracy != null ? ` (L:${v.opp_lichess_accuracy}%)` : ""}
-                                      </span>
-                                      <span
-                                        className={
-                                          v.acc_diff == null
-                                            ? "text-slate-500"
-                                            : v.acc_diff >= 0
-                                            ? "text-emerald-400"
-                                            : "text-rose-400"
-                                        }
-                                      >
-                                        {v.acc_diff != null
-                                          ? `${v.acc_diff > 0 ? "+" : ""}${v.acc_diff}%`
-                                          : "—"}
-                                      </span>
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </td>
-                        </tr>
-                      )}
-                    </React.Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </ChartCard>
+        {/* Row 4: Opening repertoire by family: all families, sortable, W/D/L %, variant drill-down */}
+        <OpeningFamiliesTable openings={openings} filters={filters} setFilters={setFilters} />
 
         {/* Row 5: Common Mistakes & Blunders in the Opening by Family (with Variant Drill-Down) */}
         <ChartCard title="Common Mistakes & Blunders in the Opening (Click any row to filter exact games · Click Variants to drill down)">
