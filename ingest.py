@@ -14,17 +14,17 @@ from urllib.parse import urlparse
 import chess
 import chess.engine
 import chess.pgn
-import psycopg
 import requests
 from dotenv import load_dotenv
+
+from backend import brilliance, db, jobs
 
 load_dotenv()
 
 CHESS_USERNAME = os.getenv("CHESS_USERNAME", "your_username")
 CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "you@example.com")
-DB_DSN = os.getenv(
-    "DB_DSN", "postgresql://chess_user:chess_password@localhost:5432/chess_insights"
-)
+DB_BACKEND = db.get_backend()
+DB_DSN = db.get_dsn(backend=DB_BACKEND)
 STOCKFISH_PATH = os.getenv("STOCKFISH_PATH") or shutil.which("stockfish") or "/usr/bin/stockfish"
 
 ANALYSIS_WORKERS = int(os.getenv("ANALYSIS_WORKERS", str(max(1, (os.cpu_count() or 4) - 1))))
@@ -36,6 +36,9 @@ ANALYSIS_BATCH_LIMIT = int(os.getenv("ANALYSIS_BATCH_LIMIT", "25000"))
 COMMIT_CHUNK_SIZE = int(os.getenv("COMMIT_CHUNK_SIZE", "50"))
 SYNC_ONLY = os.getenv("SYNC_ONLY", "false").lower() in ("1", "true", "yes")
 ONLY_LATEST_ARCHIVE = os.getenv("ONLY_LATEST_ARCHIVE", "false").lower() in ("1", "true", "yes")
+# "Recent" syncs (ONLY_LATEST_ARCHIVE / the latest & sync_only modes) fetch this many monthly
+# archives, so games from the end of last month are not missed just after a month boundary.
+RECENT_ARCHIVES = 2
 ARCHIVES_LIMIT = int(os.getenv("ARCHIVES_LIMIT", "0"))
 REANALYZE_ALL = os.getenv("REANALYZE_ALL", "false").lower() in ("1", "true", "yes")
 
@@ -169,9 +172,15 @@ def evaluate_true_sacrifice(
                 for sq in opp_attackers
                 if board_after.piece_at(sq) is not None
             )
-            # Either a lower-value piece can capture our piece (e.g. pawn/minor takes Q/R),
-            # or opponent has strictly more attackers than we have defenders.
-            if min_opp_val < moved_val or len(opp_attackers) > len(my_defenders):
+            # (a) A lower-value piece can capture our piece (e.g. pawn/minor takes Q/R),
+            # (b) Opponent has strictly more attackers than we have defenders, OR
+            # (c) We captured a lesser piece (e.g. Rook takes Knight/Bishop/Pawn = exchange sac,
+            #     or Queen takes Rook/Minor/Pawn) and opponent can immediately recapture us.
+            if (
+                min_opp_val < moved_val
+                or len(opp_attackers) > len(my_defenders)
+                or (is_capture and (moved_val - captured_val) >= 2)
+            ):
                 return True
 
     # Case 3: Move intentionally leaves another friendly minor/major piece newly hanging (poisoned piece)
@@ -208,13 +217,13 @@ def classify_move(
     #    - Not in a bad position after the move (post_win_pct >= 45%)
     #    - Not already completely winning even without the sacrifice (second-best <= 86% or best <= 88%)
     not_already_crushing = (
-        (second_best_win_pct is not None and second_best_win_pct <= 86.0)
-        or (second_best_win_pct is None and best_win_pct <= 85.0)
+        (second_best_win_pct is not None and second_best_win_pct <= 90.0)
+        or (second_best_win_pct is None and best_win_pct <= 92.0)
     )
     if (
         is_sacrifice
-        and win_drop <= 2.0
-        and post_win_pct >= 45.0
+        and win_drop <= 4.5
+        and post_win_pct >= 42.0
         and not_already_crushing
     ):
         return "brilliant"
@@ -641,24 +650,21 @@ def analyze_single_game_task(task: tuple) -> dict | None:
     }
 
 
-def ensure_columns(conn: psycopg.Connection):
-    with conn.cursor() as cur:
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS pgn_raw TEXT;")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS opp_api_accuracy REAL;")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS caps_accuracy REAL;")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS opp_caps_accuracy REAL;")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS opp_computed_accuracy REAL;")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS loss_cause VARCHAR(32);")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS win_cause VARCHAR(32);")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS game_flow VARCHAR(32);")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS end_phase VARCHAR(16);")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS endgame_entry_state VARCHAR(16);")
-        cur.execute("ALTER TABLE games ADD COLUMN IF NOT EXISTS win_termination VARCHAR(32);")
-        cur.execute("ALTER TABLE moves ADD COLUMN IF NOT EXISTS is_player BOOLEAN DEFAULT TRUE;")
-    conn.commit()
+def ensure_columns(conn):
+    db.ensure_schema(conn, backend=DB_BACKEND)
 
 
-def fetch_and_store_games(conn: psycopg.Connection, username: str):
+def fetch_and_store_games(
+    conn,
+    username: str,
+    only_latest: bool | None = None,
+    archives_limit: int | None = None,
+    progress=None,
+):
+    """Fetch monthly archives into `games`. Returns the number of game rows upserted."""
+    only_latest = ONLY_LATEST_ARCHIVE if only_latest is None else only_latest
+    archives_limit = ARCHIVES_LIMIT if archives_limit is None else archives_limit
+    report = progress or (lambda _msg: None)
     if username == "your_username":
         raise ValueError("Please set CHESS_USERNAME in your .env file before running.")
 
@@ -668,13 +674,14 @@ def fetch_and_store_games(conn: psycopg.Connection, username: str):
     archive_urls = resp.json().get("archives", [])
 
     ordered_archives = list(reversed(archive_urls))
-    if ONLY_LATEST_ARCHIVE:
-        ordered_archives = ordered_archives[:1]
-    elif ARCHIVES_LIMIT > 0:
-        ordered_archives = ordered_archives[:ARCHIVES_LIMIT]
+    if only_latest:
+        ordered_archives = ordered_archives[:RECENT_ARCHIVES]
+    elif archives_limit > 0:
+        ordered_archives = ordered_archives[:archives_limit]
+    report(f"Fetching {len(ordered_archives)} monthly archive(s) from Chess.com...")
 
     inserted = 0
-    for url in ordered_archives:
+    for archive_idx, url in enumerate(ordered_archives, start=1):
         time.sleep(0.2)
         m_resp = requests.get(url, headers=HEADERS, timeout=20)
         if m_resp.status_code == 429:
@@ -697,7 +704,10 @@ def fetch_and_store_games(conn: psycopg.Connection, username: str):
 
             result, termination = normalize_result(player_side["result"])
             win_termination = opp_side.get("result") if result == "win" else None
-            played_at = datetime.fromtimestamp(g["end_time"], tz=timezone.utc)
+            played_at = db.normalize_dt(
+                datetime.fromtimestamp(g["end_time"], tz=timezone.utc),
+                backend=DB_BACKEND,
+            )
 
             pgn_game = chess.pgn.read_game(io.StringIO(g["pgn"]))
             headers = pgn_game.headers if pgn_game else {}
@@ -732,31 +742,52 @@ def fetch_and_store_games(conn: psycopg.Connection, username: str):
             ))
 
         if batch_rows:
-            with conn.cursor() as cur:
-                cur.executemany(
-                    """
-                    INSERT INTO games (
-                        game_id, url, played_at, hour_of_day, day_of_week,
-                        time_class, time_control, player_color, player_rating,
-                        opponent_rating, result, termination, win_termination, eco_code,
-                        opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                    )
-                    ON CONFLICT (game_id) DO UPDATE SET
-                        api_accuracy = COALESCE(EXCLUDED.api_accuracy, games.api_accuracy),
-                        opp_api_accuracy = COALESCE(EXCLUDED.opp_api_accuracy, games.opp_api_accuracy),
-                        win_termination = COALESCE(EXCLUDED.win_termination, games.win_termination)
-                    """,
-                    batch_rows,
+            upsert_games_sql = (
+                """
+                INSERT INTO games (
+                    game_id, url, played_at, hour_of_day, day_of_week,
+                    time_class, time_control, player_color, player_rating,
+                    opponent_rating, result, termination, win_termination, eco_code,
+                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
+                ON DUPLICATE KEY UPDATE
+                    api_accuracy = COALESCE(VALUES(api_accuracy), api_accuracy),
+                    opp_api_accuracy = COALESCE(VALUES(opp_api_accuracy), opp_api_accuracy),
+                    win_termination = COALESCE(VALUES(win_termination), win_termination)
+                """
+                if DB_BACKEND == "singlestore"
+                else """
+                INSERT INTO games (
+                    game_id, url, played_at, hour_of_day, day_of_week,
+                    time_class, time_control, player_color, player_rating,
+                    opponent_rating, result, termination, win_termination, eco_code,
+                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT (game_id) DO UPDATE SET
+                    api_accuracy = COALESCE(EXCLUDED.api_accuracy, games.api_accuracy),
+                    opp_api_accuracy = COALESCE(EXCLUDED.opp_api_accuracy, games.opp_api_accuracy),
+                    win_termination = COALESCE(EXCLUDED.win_termination, games.win_termination)
+                """
+            )
+            with conn.cursor() as cur:
+                cur.executemany(upsert_games_sql, batch_rows)
             conn.commit()
             inserted += len(batch_rows)
-        print(f"Synced archive {url.split('/')[-2]}/{url.split('/')[-1]} ({inserted} total)")
+        archive_msg = (
+            f"Synced archive {url.split('/')[-2]}/{url.split('/')[-1]} "
+            f"({archive_idx}/{len(ordered_archives)}, {inserted} games)"
+        )
+        print(archive_msg)
+        report(archive_msg)
     print(f"Metadata sync complete: {inserted} games stored.")
+    return inserted
 
 
-def flush_results_batch(conn: psycopg.Connection, results_batch: list[dict]):
+def flush_results_batch(conn, results_batch: list[dict]):
     if not results_batch:
         return
 
@@ -778,22 +809,35 @@ def flush_results_batch(conn: psycopg.Connection, results_batch: list[dict]):
             item["game_id"],
         ))
 
+    upsert_moves_sql = (
+        """
+        INSERT INTO moves (
+            game_id, ply, move_san, phase, eval_cp,
+            win_pct_drop, classification, time_spent_sec, is_player
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON DUPLICATE KEY UPDATE
+            is_player = VALUES(is_player),
+            eval_cp = VALUES(eval_cp),
+            win_pct_drop = VALUES(win_pct_drop),
+            classification = VALUES(classification)
+        """
+        if DB_BACKEND == "singlestore"
+        else """
+        INSERT INTO moves (
+            game_id, ply, move_san, phase, eval_cp,
+            win_pct_drop, classification, time_spent_sec, is_player
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (game_id, ply) DO UPDATE SET
+            is_player = EXCLUDED.is_player,
+            eval_cp = EXCLUDED.eval_cp,
+            win_pct_drop = EXCLUDED.win_pct_drop,
+            classification = EXCLUDED.classification
+        """
+    )
+
     with conn.cursor() as cur:
         if all_move_records:
-            cur.executemany(
-                """
-                INSERT INTO moves (
-                    game_id, ply, move_san, phase, eval_cp,
-                    win_pct_drop, classification, time_spent_sec, is_player
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (game_id, ply) DO UPDATE SET
-                    is_player = EXCLUDED.is_player,
-                    eval_cp = EXCLUDED.eval_cp,
-                    win_pct_drop = EXCLUDED.win_pct_drop,
-                    classification = EXCLUDED.classification
-                """,
-                all_move_records,
-            )
+            cur.executemany(upsert_moves_sql, all_move_records)
         cur.executemany(
             """
             UPDATE games
@@ -815,22 +859,37 @@ def flush_results_batch(conn: psycopg.Connection, results_batch: list[dict]):
     conn.commit()
 
 
-def analyze_unanalyzed_games(conn: psycopg.Connection, engine_path: str, limit: int = 25000):
+def analyze_unanalyzed_games(conn, engine_path: str, limit: int = 25000, progress=None):
+    """Run Stockfish over unanalyzed games. Returns the number of games processed."""
+    report = progress or (lambda _msg: None)
     if not os.path.exists(engine_path):
-        print(f"Stockfish not found at {engine_path}. Skipping engine analysis.")
-        return
+        raise FileNotFoundError(f"Stockfish not found at {engine_path}")
 
+    # The opponent-accuracy / opponent-move checks catch games analyzed by older versions.
+    # Only apply them to games long enough for re-analysis to fill them in: Stockfish
+    # evaluates plies after min(SKIP_OPENING_PLIES, plies - 1), so a game needs at least
+    # SKIP_OPENING_PLIES + 2 plies before both sides are guaranteed an evaluated move.
+    # Shorter games legitimately have no opponent accuracy and would otherwise be
+    # re-analyzed on every sync forever.
+    min_plies_for_opp_eval = SKIP_OPENING_PLIES + 2
     where_cond = (
         "g.pgn_raw IS NOT NULL"
         if REANALYZE_ALL
-        else """g.pgn_raw IS NOT NULL
+        else f"""g.pgn_raw IS NOT NULL
               AND (
                   g.analyzed = FALSE
-                  OR g.opp_computed_accuracy IS NULL
                   OR (g.result = 'win' AND g.win_cause IS NULL)
                   OR (g.result = 'loss' AND g.loss_cause IS NULL)
-                  OR NOT EXISTS (
-                      SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.is_player = FALSE
+                  OR (
+                      (
+                          g.opp_computed_accuracy IS NULL
+                          OR NOT EXISTS (
+                              SELECT 1 FROM moves m WHERE m.game_id = g.game_id AND m.is_player = FALSE
+                          )
+                      )
+                      AND (
+                          SELECT MAX(mp.ply) FROM moves mp WHERE mp.game_id = g.game_id
+                      ) >= {int(min_plies_for_opp_eval)}
                   )
               )"""
     )
@@ -850,7 +909,9 @@ def analyze_unanalyzed_games(conn: psycopg.Connection, engine_path: str, limit: 
     total_to_analyze = len(rows)
     if total_to_analyze == 0:
         print("All games are already analyzed with full player & opponent move flags.")
-        return
+        report("No new games need Stockfish analysis")
+        return 0
+    report(f"Analyzing {total_to_analyze} games with Stockfish...")
 
     workers = max(1, min(ANALYSIS_WORKERS, total_to_analyze))
     print(
@@ -906,10 +967,12 @@ def analyze_unanalyzed_games(conn: psycopg.Connection, engine_path: str, limit: 
                         elapsed = max(0.1, time.time() - t0)
                         rate = completed / elapsed
                         eta_min = ((total_to_analyze - completed) / rate) / 60.0
-                        print(
-                            f"Progress: {completed}/{total_to_analyze} games "
+                        progress_msg = (
+                            f"Analyzed {completed}/{total_to_analyze} games "
                             f"({rate:.1f} games/sec · ETA ~{eta_min:.1f} min)"
                         )
+                        print(progress_msg)
+                        report(progress_msg)
 
             # Flush partial/final batch at the end of each window so the last batch commits promptly
             if pending_writes:
@@ -918,10 +981,12 @@ def analyze_unanalyzed_games(conn: psycopg.Connection, engine_path: str, limit: 
                 elapsed = max(0.1, time.time() - t0)
                 rate = completed / elapsed
                 eta_min = ((total_to_analyze - completed) / rate) / 60.0
-                print(
-                    f"Progress: {completed}/{total_to_analyze} games "
+                progress_msg = (
+                    f"Analyzed {completed}/{total_to_analyze} games "
                     f"({rate:.1f} games/sec · ETA ~{eta_min:.1f} min)"
                 )
+                print(progress_msg)
+                report(progress_msg)
 
             if timed_out:
                 break
@@ -944,6 +1009,128 @@ def analyze_unanalyzed_games(conn: psycopg.Connection, engine_path: str, limit: 
 
     total_min = (time.time() - t0) / 60.0
     print(f"Finished analyzing {completed} games in {total_min:.1f} minutes.")
+    return completed
+
+
+def ensure_tables(conn):
+    ensure_columns(conn)
+    jobs.ensure_runs_table(conn, DB_BACKEND)
+
+
+def execute_run(conn, run_id: str, task: str, mode: str | None) -> None:
+    """Execute one recorded run, reporting progress and the final status to sync_runs."""
+    last_report = [0.0]
+
+    def progress(msg: str) -> None:
+        # Throttle heartbeats to at most one every 2s to keep DB writes cheap.
+        now = time.monotonic()
+        if now - last_report[0] >= 2.0:
+            last_report[0] = now
+            jobs.update_progress(conn, DB_BACKEND, run_id, msg)
+
+    print(f"Executing run {run_id}: task={task} mode={mode}")
+    try:
+        if task == jobs.TASK_SYNC:
+            spec = jobs.SYNC_MODES.get(mode or jobs.DEFAULT_SYNC_MODE)
+            if spec is None:
+                raise ValueError(f"Unknown sync mode '{mode}'")
+            synced = fetch_and_store_games(
+                conn, CHESS_USERNAME, only_latest=spec["only_latest"], archives_limit=0, progress=progress
+            )
+            summary = f"Fetched {synced} games from Chess.com"
+            if spec["analyze"]:
+                analyzed = analyze_unanalyzed_games(
+                    conn, STOCKFISH_PATH, limit=ANALYSIS_BATCH_LIMIT, progress=progress
+                )
+                summary += f"; analyzed {analyzed} with Stockfish"
+            else:
+                summary += " (Stockfish skipped)"
+        elif task == jobs.TASK_RECLASSIFY:
+            changed = brilliance.backfill_brilliant_classifications(conn, DB_BACKEND, progress=progress)
+            summary = f"Reclassification complete: {changed} moves changed"
+        else:
+            raise ValueError(f"Unknown task '{task}'")
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"Run {run_id} failed: {exc}")
+        jobs.finish_run(conn, DB_BACKEND, run_id, jobs.STATUS_FAILED, f"{type(exc).__name__}: {exc}")
+        raise
+    print(summary)
+    jobs.finish_run(conn, DB_BACKEND, run_id, jobs.STATUS_SUCCEEDED, summary)
+
+
+def run_from_env(conn) -> None:
+    """CLI / Cloud Scheduler path. Honors SYNC_RUN_ID (UI-dispatched Cloud Run job) or env flags."""
+    run_id = os.getenv("SYNC_RUN_ID", "").strip()
+    if run_id:
+        run = jobs.get_run(conn, run_id)
+        if not run:
+            raise SystemExit(f"Run {run_id} not found")
+        if not jobs.claim_run(conn, DB_BACKEND, run_id):
+            raise SystemExit(f"Run {run_id} is not queued (status={run['status']}); refusing to run twice")
+        execute_run(conn, run_id, run["task"], run["mode"])
+        return
+
+    # Legacy env-driven run (run-worker.sh, scheduler). Recorded so it shows on the Data page.
+    if ARCHIVES_LIMIT > 0 and not ONLY_LATEST_ARCHIVE:
+        # No named mode covers an N-archive limit; run directly but still record it.
+        mode = f"last_{ARCHIVES_LIMIT}"
+    elif SYNC_ONLY:
+        mode = "sync_only" if ONLY_LATEST_ARCHIVE else "sync_only_full"
+    else:
+        mode = "latest" if ONLY_LATEST_ARCHIVE else "full"
+    run_id = jobs.create_run(
+        conn, DB_BACKEND, jobs.TASK_SYNC, mode, source="cli", status=jobs.STATUS_RUNNING, runner="cli"
+    )
+
+    def progress(msg: str) -> None:
+        jobs.update_progress(conn, DB_BACKEND, run_id, msg)
+
+    try:
+        synced = fetch_and_store_games(conn, CHESS_USERNAME, progress=progress)
+        summary = f"Fetched {synced} games from Chess.com"
+        if not SYNC_ONLY:
+            analyzed = analyze_unanalyzed_games(conn, STOCKFISH_PATH, limit=ANALYSIS_BATCH_LIMIT, progress=progress)
+            summary += f"; analyzed {analyzed} with Stockfish"
+        else:
+            print("SYNC_ONLY=true set; skipping Stockfish engine pass.")
+            summary += " (Stockfish skipped)"
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        jobs.finish_run(conn, DB_BACKEND, run_id, jobs.STATUS_FAILED, f"{type(exc).__name__}: {exc}")
+        raise
+    jobs.finish_run(conn, DB_BACKEND, run_id, jobs.STATUS_SUCCEEDED, summary)
+
+
+def listen_forever(poll_seconds: float = 3.0) -> None:
+    """Local queue runner (Docker Compose `jobs` service): execute runs queued from the UI."""
+    print(f"Listening for queued runs (backend={DB_BACKEND}, poll={poll_seconds}s)...")
+    while True:
+        try:
+            db.wait_for_db(max_wait_sec=300, backend=DB_BACKEND)
+            with db.connect(dict_rows=False, backend=DB_BACKEND) as conn:
+                ensure_tables(conn)
+                while True:
+                    jobs.expire_stale_runs(conn, DB_BACKEND)
+                    run_id = jobs.next_queued_run_id(conn)
+                    if run_id and jobs.claim_run(conn, DB_BACKEND, run_id):
+                        run = jobs.get_run(conn, run_id)
+                        try:
+                            execute_run(conn, run_id, run["task"], run["mode"])
+                        except Exception:
+                            pass  # already recorded as failed; keep listening
+                        continue
+                    conn.commit()  # end the read transaction so new rows are visible
+                    time.sleep(poll_seconds)
+        except Exception as exc:
+            print(f"Listener error (reconnecting in 10s): {exc}")
+            time.sleep(10)
 
 
 if __name__ == "__main__":
@@ -952,13 +1139,24 @@ if __name__ == "__main__":
     except RuntimeError:
         pass
 
-    with psycopg.connect(DB_DSN) as conn:
-        ensure_columns(conn)
-        fetch_and_store_games(conn, CHESS_USERNAME)
-        if not SYNC_ONLY:
-            analyze_unanalyzed_games(conn, STOCKFISH_PATH, limit=ANALYSIS_BATCH_LIMIT)
-        else:
-            print("SYNC_ONLY=true set; skipping Stockfish engine pass.")
+    print(f"Starting chess-insights worker using backend={DB_BACKEND}")
+    if "--listen" in sys.argv[1:]:
+        listen_forever()
+
+    exit_code = 0
+    db.wait_for_db(max_wait_sec=60, backend=DB_BACKEND)
+    with db.connect(dict_rows=False, backend=DB_BACKEND) as conn:
+        ensure_tables(conn)
+        try:
+            run_from_env(conn)
+        except SystemExit as exc:
+            print(exc)
+            exit_code = 1
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            exit_code = 1
 
     for child in multiprocessing.active_children():
         try:
@@ -968,4 +1166,4 @@ if __name__ == "__main__":
             pass
     sys.stdout.flush()
     sys.stderr.flush()
-    os._exit(0)
+    os._exit(exit_code)

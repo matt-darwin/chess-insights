@@ -1,0 +1,31 @@
+server {
+    listen ${PORT};
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Re-resolve the backend hostname instead of caching its IP from startup, so a
+    # recreated API container (new IP) or a Cloud Run backend keeps working.
+    # NGINX_LOCAL_RESOLVERS is filled from /etc/resolv.conf by the nginx image entrypoint.
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
+
+    location /api/ {
+        # Using a variable forces per-request DNS resolution; the original /api/... URI
+        # is passed through unchanged.
+        set $backend_upstream ${BACKEND_URL};
+        proxy_pass $backend_upstream;
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Heavy insight queries against a small (free-tier) database can take a while.
+        proxy_read_timeout 180s;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

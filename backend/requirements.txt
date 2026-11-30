@@ -1,5 +1,11 @@
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
 psycopg[binary]==3.2.1
+singlestoredb>=1.0.0
 python-dotenv==1.0.1
 chess==1.10.0
+google-auth>=2.30
+# <47: cryptography 47+ arm64 wheels crash ("Illegal instruction") on Apple Silicon
+# Linux VMs (Colima/Docker); needed by google-auth for IAP ES256 JWT verification.
+cryptography>=46,<47
+requests>=2.31

@@ -1,0 +1,36 @@
+# Override file to run Chess Insights with SingleStore instead of PostgreSQL.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.singlestore.yml up -d --build
+# Or set in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.singlestore.yml
+
+services:
+  postgres:
+    profiles: ["postgres"]
+
+  singlestore:
+    profiles: !reset []
+
+  backend:
+    environment:
+      DB_BACKEND: singlestore
+      DB_DSN: ${DOCKER_DB_DSN:-mysql://root:chess_password@singlestore:3306/chess_insights}
+    depends_on:
+      singlestore:
+        condition: service_healthy
+
+  worker:
+    environment:
+      DB_BACKEND: singlestore
+      DB_DSN: ${DOCKER_DB_DSN:-mysql://root:chess_password@singlestore:3306/chess_insights}
+    depends_on:
+      singlestore:
+        condition: service_healthy
+
+  jobs:
+    environment:
+      DB_BACKEND: singlestore
+      DB_DSN: ${DOCKER_DB_DSN:-mysql://root:chess_password@singlestore:3306/chess_insights}
+    depends_on:
+      singlestore:
+        condition: service_healthy

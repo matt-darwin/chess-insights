@@ -1,0 +1,12 @@
+# Build context for Dockerfile.app / Dockerfile.worker is the repo root.
+# Keep secrets, state and local build output out of images.
+.git
+.env
+.env.*
+!.env.example
+terraform/
+**/__pycache__
+**/*.pyc
+frontend/node_modules
+frontend/dist
+.DS_Store

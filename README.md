@@ -1,162 +1,192 @@
-# Chess Insights — Self-Hosted Chess.com Analytics & Stockfish Review Platform
+# Chess Insights: Chess.com Analytics & Stockfish Review Platform
 
-A containerized full-stack analytics dashboard and engine-backed game review platform for your **Chess.com** games. It automatically ingests your full PGN archive, runs parallel **Stockfish** move-by-move evaluations, classifies every move and game trajectory, and provides an interactive React dashboard with dual **Chess.com (CAPS)** and **Lichess** accuracy scales.
+A full-stack analytics dashboard and engine-backed game review platform for your **Chess.com** games. It imports your full PGN archive, runs parallel **Stockfish** move-by-move evaluation, classifies every move and game trajectory, and provides an interactive React dashboard with both **Chess.com (CAPS)** and **Lichess** accuracy scales.
+
+Run it locally with Docker (on **PostgreSQL** or **SingleStore**), or deploy it privately to **Google Cloud**, where it typically costs nothing on free tiers.
 
 ---
 
 ## Table of Contents
-1. [Architecture & Repository Layout](#architecture--repository-layout)
+1. [Choose a Setup](#choose-a-setup)
 2. [Prerequisites](#prerequisites)
-3. [Quick Start Installation](#quick-start-installation)
-4. [Configuration Reference (`.env`)](#configuration-reference-env)
-5. [Ingesting & Analyzing Games](#ingesting--analyzing-games)
-   - [Initial Full Backfill](#initial-full-backfill)
-   - [Daily / Incremental Syncs](#daily--incremental-syncs)
-   - [Metadata-Only Sync (No Engine)](#metadata-only-sync-no-engine)
-   - [Running `ingest.py` Directly on Host](#running-ingestpy-directly-on-host)
-6. [Using the Dashboard](#using-the-dashboard)
-   - [Accuracy Scales (Chess.com CAPS vs. Lichess)](#accuracy-scales-chesscom-caps-vs-lichess)
-   - [Global Filters & Interactive Drill-Downs](#global-filters--interactive-drill-downs)
-   - [Analytics Modules](#analytics-modules)
-   - [Individual Game Replay & Stockfish Modal](#individual-game-replay--stockfish-modal)
-7. [REST API Reference](#rest-api-reference)
-8. [Upgrading & Maintenance](#upgrading--maintenance)
-9. [Troubleshooting](#troubleshooting)
+3. [Installation](#installation)
+   - [Option 1: Local with PostgreSQL](#option-1-local-with-postgresql-default)
+   - [Option 2: Local with SingleStore](#option-2-local-with-singlestore)
+   - [Option 3: Local app + SingleStore Free Shared Tier](#option-3-local-app--singlestore-free-shared-tier)
+   - [Option 4: Google Cloud deployment](#option-4-google-cloud-deployment)
+4. [Loading & Analyzing Games](#loading--analyzing-games)
+5. [Using the Dashboard](#using-the-dashboard)
+6. [Configuration Reference](#configuration-reference)
+7. [Architecture & Repository Layout](#architecture--repository-layout)
+8. [REST API Reference](#rest-api-reference)
+9. [Upgrading & Maintenance](#upgrading--maintenance)
+10. [Troubleshooting](#troubleshooting)
 
 ---
 
-## Architecture & Repository Layout
+## Choose a Setup
 
-```text
-chess-insights/
-├── docker-compose.yml       # Orchestrates Postgres, FastAPI backend, Nginx/React UI, and Worker
-├── init.sql                 # Initial PostgreSQL schema (games & moves tables + indexes)
-├── .env.example             # Template for environment variables
-├── ingest.py                # Chess.com API fetcher + parallel Stockfish analysis worker
-├── Dockerfile.worker        # Python 3.12 + Stockfish image for ingestion/analysis jobs
-├── run-worker.sh            # Helper script to build and run the worker container
-├── backend/
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   └── main.py              # FastAPI REST API + automatic schema migrations
-└── frontend/
-    ├── Dockerfile
-    ├── nginx.conf           # Serves React build & reverse-proxies /api/* to backend:8000
-    ├── package.json
-    └── src/
-        ├── App.jsx          # Main analytics dashboard, charts, filters & game explorer
-        └── GameModal.jsx    # Interactive PGN board replay, eval chart & move breakdown
-```
+| Option | App runs | Database | Sign-in | Best for |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Local + PostgreSQL** | Docker on your machine | Postgres container | None | Quickest start |
+| **2. Local + SingleStore** | Docker on your machine | SingleStore dev container | None | Trying SingleStore locally |
+| **3. Local + cloud SingleStore** | Docker on your machine | SingleStore Free Shared Tier | None | Sharing one database between your laptop and the cloud deployment |
+| **4. Google Cloud** | Cloud Run (scale to zero) | SingleStore Free Shared Tier **or** Neon Postgres | Google sign-in (IAP) | Private access from anywhere |
 
-### Services & Ports
-| Service | Container Name | Default Port | Description |
-| :--- | :--- | :--- | :--- |
-| **postgres** | `chess_insights_db` | `5432` | PostgreSQL 16 database persisted in Docker volume `chess_pgdata` |
-| **backend** | `chess_insights_api` | `8000` | FastAPI analytics server (auto-runs idempotent schema migrations on boot) |
-| **frontend** | `chess_insights_ui` | `3000` | React + Vite + Tailwind + Recharts UI served via Nginx |
-| **worker** | `chess_insights_worker` | — | On-demand profile (`--profile worker`) that fetches Chess.com archives & runs Stockfish |
+You can move between them: [`migrate_pg_to_singlestore.py`](#migrating-postgresql-to-singlestore) copies a Postgres database into SingleStore.
 
 ---
 
 ## Prerequisites
 
-* **Git** (`git --version`)
-* **Docker** and **Docker Compose v2** (`docker compose version`)
-* **RAM Recommendation:** Allocate at least **4–8 GB** of memory to Docker when running multi-worker Stockfish analysis (see [Troubleshooting](#troubleshooting) if you hit OOM kills).
+**All options**
 * A public **Chess.com** username.
+* **Git** (`git --version`).
+
+**Options 1–3 (local)**
+* **Docker** with **Docker Compose v2.24+** (`docker compose version`). Docker Desktop, Colima and OrbStack all work.
+* **4–8 GB of memory for Docker** when running multi-process Stockfish analysis (see [Troubleshooting](#troubleshooting)).
+
+**Option 4 (Google Cloud)**
+* A Google Cloud account with **billing enabled** (usage normally stays within free tiers).
+* **Google Cloud CLI** (`gcloud`) and **Terraform 1.5+**. Docker is not needed: images are built in Cloud Build.
 
 ---
 
-## Quick Start Installation
+## Installation
 
-1. **Clone the repository and enter the project directory:**
-   ```bash
-   git clone https://github.com/matt-darwin/chess-insights.git
-   cd chess-insights
-   ```
+Start by cloning the repository and creating your `.env`:
 
-2. **Create your `.env` file from the example template:**
-   ```bash
-   cp .env.example .env
-   ```
+```bash
+git clone https://github.com/matt-darwin/chess-insights.git
+cd chess-insights
+cp .env.example .env
+```
 
-3. **Edit `.env` and set your Chess.com username and contact email** (required by Chess.com's Public API `User-Agent` policy):
+Edit `.env` and set your Chess.com username and a contact email. Chess.com's public API asks clients to identify themselves in the `User-Agent`:
+
+```env
+CHESS_USERNAME=your_chess_com_username
+CONTACT_EMAIL=you@example.com
+```
+
+### Option 1: Local with PostgreSQL (default)
+
+```bash
+docker compose up -d --build
+```
+
+This starts `postgres`, `backend` (API on port 8000), `frontend` (dashboard on port 3000) and `jobs` (runs syncs started from the dashboard). Then:
+
+1. Open **[http://localhost:3000](http://localhost:3000)**.
+2. Click **Data**, choose **Full history** and press **Start sync** to import and analyze your games (see [Loading & Analyzing Games](#loading--analyzing-games)).
+
+### Option 2: Local with SingleStore
+
+1. Add these to `.env`, so plain `docker compose` and `./run-worker.sh` use SingleStore:
    ```env
-   CHESS_USERNAME=your_chess_com_username
-   CONTACT_EMAIL=you@example.com
+   COMPOSE_FILE=docker-compose.yml:docker-compose.singlestore.yml
+   DB_BACKEND=singlestore
+   DB_DSN=mysql://root:chess_password@localhost:3306/chess_insights
+   DOCKER_DB_DSN=mysql://root:chess_password@singlestore:3306/chess_insights
    ```
-
-4. **Start the core stack (PostgreSQL, FastAPI backend, and React frontend):**
+   **On Apple Silicon** also add `SINGLESTORE_IMAGE_TAG=0.2.62`. Newer `singlestoredb-dev` images don't run under emulation; see [Troubleshooting](#troubleshooting).
+2. Start the stack:
    ```bash
-   docker compose up -d --build postgres backend frontend
+   docker compose up -d --build
    ```
+3. Open [http://localhost:3000](http://localhost:3000) and sync from **Data** as in Option 1. SingleStore Studio (SQL editor) is at [http://localhost:8080](http://localhost:8080) (user `root`, password `chess_password` unless you set `SINGLESTORE_PASSWORD`).
 
-5. **Run the worker to download your Chess.com games and evaluate them with Stockfish:**
+### Option 3: Local app + SingleStore Free Shared Tier
+
+The dashboard, API and worker run locally against a free cloud SingleStore workspace. This is useful for sharing data with an [Option 4](#option-4-google-cloud-deployment) deployment.
+
+1. **Create the workspace:** follow [terraform/README.md → Option A](terraform/README.md#option-a-singlestore-free-shared-tier). You'll end up with a DSN like:
+   ```text
+   mysql://USER:URL_ENCODED_PASSWORD@svc-xxxx-shared-dml.aws-virginia-N.svc.singlestore.com:3333/DB_NAME?ssl_verify_cert=true&ssl_verify_identity=true
+   ```
+   The password must be URL-encoded, and the `ssl_*` options are required: the workspace only accepts TLS.
+2. **Create a separate env file** (e.g. `.env.cloud`, gitignored) by copying `.env`, then set:
+   ```env
+   ENV_FILE=.env.cloud
+   COMPOSE_FILE=docker-compose.yml:docker-compose.external-db.yml
+   DB_BACKEND=singlestore
+   DB_DSN=mysql://...           # the DSN above (used by host-side scripts)
+   DOCKER_DB_DSN=mysql://...    # the same DSN (used inside the containers)
+   TARGET_S2_DSN=mysql://...    # the same DSN (target for migrate_pg_to_singlestore.py)
+   ```
+   `docker-compose.external-db.yml` stops compose starting a local database.
+3. **Start the stack with that file:**
    ```bash
-   chmod +x run-worker.sh
-   ./run-worker.sh 4
+   docker compose --env-file .env.cloud up -d --build
+   ENV_FILE=.env.cloud ./run-worker.sh 4   # CLI runs use the same file
    ```
-   *(Pass the desired number of parallel Stockfish worker processes as the first argument, e.g., `./run-worker.sh 4` or `./run-worker.sh 6`.)*
+4. **Load data:** sync from **Data**, or [migrate an existing local Postgres database](#migrating-postgresql-to-singlestore).
 
-6. **Open the dashboard in your browser:**
-   * **Web UI:** [http://localhost:3000](http://localhost:3000)
-   * **API Health Check:** [http://localhost:8000/api/health](http://localhost:8000/api/health)
+### Option 4: Google Cloud deployment
+
+The [`terraform/`](terraform/) directory deploys a private, scale-to-zero stack:
+
+* **Dashboard + API:** one Cloud Run service (`Dockerfile.app`) in `us-east4`, next to SingleStore's free tier in AWS `us-east-1`.
+* **Sign-in:** Identity-Aware Proxy (IAP). Only Google accounts in `iap_members` can open it, and only `admin_emails` can start syncs. The app also verifies IAP's signed JWT on every request.
+* **Worker:** a Cloud Run job, started from the Data page or an optional daily Cloud Scheduler trigger. It's billed only while running.
+* **Database:** **SingleStore Free Shared Tier** (you supply the DSN) or **Neon** Postgres (Terraform provisions it).
+
+**Steps.** These are summarized here; [`terraform/README.md`](terraform/README.md) has full instructions for each:
+
+1. Install `gcloud` and Terraform, create a GCP project, link billing, then run `gcloud auth login` and `gcloud auth application-default login`.
+2. Create the database: a SingleStore free workspace (copy the DSN) **or** a Neon API key (`export TF_VAR_neon_api_key=...`).
+3. `cd terraform && cp terraform.tfvars.example terraform.tfvars`. Set `project_id`, `chess_username`, `contact_email`, `iap_members`, `admin_emails` and the database option.
+4. **Personal Google accounts (e.g. Gmail) only:** create an OAuth client in the console and save its JSON as `terraform/client_secret*.json`. IAP's default client only admits accounts in your organization.
+5. Run `./deploy.sh`. It builds the images in Cloud Build, applies Terraform and prints the dashboard URL.
+6. Sign in, open **Data** and run a **Full history** sync, or migrate your local data.
 
 ---
 
-## Configuration Reference (`.env`)
+## Loading & Analyzing Games
 
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `CHESS_USERNAME` | `your_chess_com_username` | Target Chess.com username whose public monthly archives will be imported. |
-| `CONTACT_EMAIL` | `you@example.com` | Included in HTTP `User-Agent` headers sent to `api.chess.com`. |
-| `DB_DSN` | `postgresql://chess_user:chess_password@localhost:5432/chess_insights` | Postgres connection string (automatically overridden inside Docker Compose to use `@postgres:5432`). |
-| `ANALYSIS_WORKERS` | `11` (or CPU count − 1) | Number of parallel Python/Stockfish worker processes. Set to `4`–`8` on laptops/Docker Desktop. |
-| `ENGINE_NODES` | `25000` | Maximum Stockfish search nodes per ply (`25000` balances high accuracy with ~6–12 games/sec throughput). |
-| `ENGINE_TIME_CAP` | `0.04` | Hard per-move time cap in seconds (`0.04` = 40 ms max per ply). |
-| `ENGINE_HASH_MB` | `128` | Transposition table size in MB **per worker**. Keep at `32`–`128` MB (`workers × hash` must fit comfortably in Docker RAM). |
-| `SKIP_OPENING_PLIES` | `8` | Skips Stockfish evaluation on the first *N* plies (4 full moves) to accelerate ingestion while still classifying book deviations. |
-| `ANALYSIS_BATCH_LIMIT` | `25000` | Maximum unanalyzed games processed in a single worker invocation. |
-| `COMMIT_CHUNK_SIZE` | `50` | Number of analyzed games committed to PostgreSQL per transaction batch. |
-| `SYNC_ONLY` | `false` | When `true`, fetches new PGNs and metadata from Chess.com without running Stockfish. |
-| `REANALYZE_ALL` | `false` | When `true`, re-runs MultiPV=2 Stockfish classification across previously analyzed games. |
-| `ONLY_LATEST_ARCHIVE` | `false` | When `true`, polls only the most recent monthly Chess.com archive instead of all historical months. |
-| `ARCHIVES_LIMIT` | `0` | If `> 0`, fetches only the *N* most recent monthly archives (e.g., `2` at the start of a new month). |
+Every run is **idempotent**: games are upserted by `game_id`, and already-analyzed games are skipped unless re-analysis is requested.
 
----
+### From the dashboard (recommended)
+Click **Data** in the dashboard header (`/#/data`):
 
-## Ingesting & Analyzing Games
+| Mode | What it does |
+| :--- | :--- |
+| **Last two months** *(default)* | Fetches this month's and last month's archives and runs Stockfish on new games. Covering last month means games played just before a month boundary aren't missed. |
+| **Full history** | Fetches every monthly archive and analyzes anything not yet analyzed. Use for the first import. |
+| **Sync only (no Stockfish)** | Fetches the last two months' games without engine analysis. Ratings, openings and Chess.com accuracies appear immediately. |
+| **Reclassify brilliant moves** | Re-applies the brilliant-sacrifice rules to all analyzed games using stored evaluations (about 1.5 minutes for 22k games). Run it after changing the classification rules. |
 
-All ingestion runs are **idempotent** (`ON CONFLICT DO NOTHING` on `game_id`). Already-stored games are never duplicated, and already-analyzed games are skipped automatically.
+Locally, runs execute in the `jobs` service; on Google Cloud, in the Cloud Run worker job. Only one run is active at a time, and queued runs can be cancelled. The **Recent runs** table shows live progress, duration, result and who started each run, including CLI and scheduled runs.
 
-### Initial Full Backfill
-Fetches every historical monthly archive for `CHESS_USERNAME` and evaluates all unanalyzed games:
+### From the command line
 ```bash
-./run-worker.sh 4
+./run-worker.sh 4                                                           # full history, 4 Stockfish processes
+docker compose --profile worker run --rm -e ONLY_LATEST_ARCHIVE=true worker # last two months
+docker compose --profile worker run --rm -e SYNC_ONLY=true worker           # metadata only, no engine
 ```
-Because results are committed every `COMMIT_CHUNK_SIZE` (50) games, you can refresh [http://localhost:3000](http://localhost:3000) while a large backfill is in progress to see games appear incrementally.
+Results are committed every `COMMIT_CHUNK_SIZE` (50) games, so you can refresh the dashboard during a long import.
 
-### Daily / Incremental Syncs
-Poll only your latest monthly archive (~1 second network fetch) and run Stockfish only on newly played games:
-```bash
-docker compose --profile worker run --rm -e ONLY_LATEST_ARCHIVE=true -e ANALYSIS_WORKERS=4 worker
-```
-Around the first few days of a new calendar month, use `ARCHIVES_LIMIT=2` to cover both the new month and the end of the previous month:
-```bash
-docker compose --profile worker run --rm -e ARCHIVES_LIMIT=2 -e ANALYSIS_WORKERS=4 worker
-```
-
-### Metadata-Only Sync (No Engine)
-Import all games, ratings, openings, terminations, and official Chess.com CAPS accuracies immediately without waiting for Stockfish:
-```bash
-docker compose --profile worker run --rm -e SYNC_ONLY=true worker
-```
-
-### Running `ingest.py` Directly on Host
-If you have Python 3.11+ and `stockfish` installed locally (e.g., via `brew install stockfish` or `apt install stockfish`), you can run the pipeline outside Docker against the exposed Postgres port (`localhost:5432`):
+### Running `ingest.py` directly on the host
+With Python 3.11+ and Stockfish installed (`brew install stockfish` / `apt install stockfish`), run against the exposed database port:
 ```bash
 pip install -r requirements.txt
 python ingest.py
+```
+
+### Migrating PostgreSQL to SingleStore
+`migrate_pg_to_singlestore.py` streams `games` and `moves` from Postgres into SingleStore in idempotent batches, creates the schema if needed (`SHARD KEY (game_id)` on both tables, `SORT KEY (played_at DESC, …)` on `games`, `SORT KEY (game_id, ply)` on `moves`) and verifies row counts.
+
+```bash
+# Into the local SingleStore container (Option 2)
+docker compose --profile postgres --profile singlestore up -d postgres singlestore
+docker compose --profile worker run --rm --no-deps worker python -u migrate_pg_to_singlestore.py \
+  --source-dsn postgresql://chess_user:chess_password@postgres:5432/chess_insights \
+  --target-dsn mysql://root:chess_password@singlestore:3306/chess_insights
+
+# Into a SingleStore Free Shared Tier workspace (Options 3 and 4); the target comes from TARGET_S2_DSN
+docker compose --env-file .env.cloud --profile worker run --rm --no-deps worker python -u migrate_pg_to_singlestore.py \
+  --source-dsn postgresql://chess_user:chess_password@postgres:5432/chess_insights
 ```
 
 ---
@@ -187,6 +217,9 @@ All charts and tables respond dynamically to the top filter bar—and **clicking
 * **Opening Repertoire & Mistake Explorer:** Win rates, Chess.com vs. Lichess accuracies for both sides, book-exit tracking (`Left Book First`), and recurring opening mistakes/blunders grouped by family and variant.
 * **Games Explorer:** Paginated, filterable game log with move counts, book depth, dual-scale accuracies, and one-click replay.
 
+### Data Page: Sync & Reclassify
+Click **Data** in the header to import games, run Stockfish and reclassify moves. See [Loading & Analyzing Games](#loading--analyzing-games).
+
 ### Individual Game Replay & Stockfish Modal
 Click any game row (or its **Replay** button) to open the interactive board modal:
 * Step through moves with on-screen controls or **Left/Right/Up/Down arrow keys**, flip board orientation, and copy raw PGN.
@@ -196,48 +229,141 @@ Click any game row (or its **Replay** button) to open the interactive board moda
 
 ---
 
+## Configuration Reference
+
+Set in `.env` (or the file passed with `--env-file`). On Google Cloud, Terraform sets the equivalents; see `terraform/variables.tf`.
+
+**Core & database**
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `CHESS_USERNAME` | `your_chess_com_username` | Chess.com username whose public monthly archives are imported. |
+| `CONTACT_EMAIL` | `you@example.com` | Sent in the `User-Agent` to `api.chess.com`. |
+| `DB_BACKEND` | `postgres` | `postgres` or `singlestore` (auto-detected from the `DB_DSN` scheme if omitted). |
+| `DB_DSN` | local Postgres | Connection string used by host-side scripts: `postgresql://…` or `mysql://…` / `singlestore://…`. |
+| `DOCKER_DB_DSN` | Postgres container | Connection string used inside the containers. |
+| `TARGET_S2_DSN` / `SOURCE_PG_DSN` | local containers | Defaults for `migrate_pg_to_singlestore.py`. |
+| `COMPOSE_FILE` | `docker-compose.yml` | Compose files to combine, e.g. `docker-compose.yml:docker-compose.singlestore.yml`. |
+| `ENV_FILE` | `.env` | Env file the `jobs` / `worker` containers load. Set it to the file's own name in alternatives like `.env.cloud`. |
+| `SINGLESTORE_PASSWORD` | `chess_password` | `root` password for the local SingleStore container. |
+| `SINGLESTORE_IMAGE_TAG` | `latest` | `singlestoredb-dev` image tag; use `0.2.62` on Apple Silicon. |
+
+**Analysis**
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ANALYSIS_WORKERS` | CPU count − 1 | Parallel Stockfish processes. Use `4`–`8` on laptops. |
+| `ENGINE_NODES` | `25000` | Maximum Stockfish search nodes per ply. |
+| `ENGINE_TIME_CAP` | `0.04` | Hard per-move time cap in seconds. |
+| `ENGINE_HASH_MB` | `128` | Hash table size **per worker**. `workers × hash` must fit in Docker's memory. |
+| `SKIP_OPENING_PLIES` | `8` | Skips engine evaluation of the first *N* plies. |
+| `ANALYSIS_BATCH_LIMIT` | `25000` | Maximum games analyzed per run. |
+| `COMMIT_CHUNK_SIZE` | `50` | Analyzed games committed per database transaction. |
+| `SYNC_ONLY` | `false` | CLI runs: fetch games without running Stockfish. |
+| `REANALYZE_ALL` | `false` | CLI runs: re-run Stockfish on every game. |
+| `ONLY_LATEST_ARCHIVE` | `false` | CLI runs: fetch only the two most recent monthly archives. |
+| `ARCHIVES_LIMIT` | `0` | CLI runs: if `> 0`, fetch only the *N* most recent archives. |
+
+**Runs & access control**
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ADMIN_TOKEN` | *(unset)* | Local/self-hosted only: if set, starting runs requires it (entered on the Data page). |
+| `AUTH_MODE` | `none` | `iap` on Cloud Run: every request must carry a valid IAP JWT for `IAP_AUDIENCE`; only `ADMIN_EMAILS` (comma-separated) may start runs. |
+| `JOB_RUNNER` | `queue` | `queue` (local `jobs` service) or `cloudrun` (starts the Cloud Run job named by `WORKER_JOB`). |
+| `STALE_RUN_MINUTES` | `20` | A running run with no progress for this long is marked failed. |
+
+---
+
+## Architecture & Repository Layout
+
+```text
+chess-insights/
+├── docker-compose.yml               # Postgres, SingleStore (profile), API, UI, jobs listener & worker (profile)
+├── docker-compose.singlestore.yml   # Override: run against the local SingleStore container
+├── docker-compose.external-db.yml   # Override: run against an external/cloud database (no local DB)
+├── Dockerfile.app                   # Cloud image: React build + FastAPI in one container
+├── Dockerfile.worker                # Python 3.12 + Stockfish: ingestion, analysis, migration
+├── init.sql / init_singlestore.sql  # Initial schemas (Postgres / SingleStore columnstore)
+├── ingest.py                        # Chess.com fetcher, parallel Stockfish analysis, run executor (--listen)
+├── migrate_pg_to_singlestore.py     # Postgres → SingleStore batch migration
+├── run-worker.sh                    # Build and run a one-off worker (ENV_FILE=... supported)
+├── .env.example                     # Configuration template
+├── .gcloudignore / .dockerignore    # Keep secrets and build output out of uploads and images
+├── backend/
+│   ├── main.py                      # FastAPI API (+ serves the React build when STATIC_DIR is set)
+│   ├── auth.py                      # IAP JWT verification and admin checks (AUTH_MODE=iap)
+│   ├── db.py                        # Postgres/SingleStore adapter and SQL dialect helpers
+│   ├── jobs.py                      # sync_runs table, run lifecycle, dispatch (queue / Cloud Run)
+│   ├── brilliance.py                # Brilliant-sacrifice detection and reclassification
+│   └── Dockerfile, requirements.txt
+├── frontend/
+│   ├── src/Root.jsx                 # Hash router: dashboard (#/) and Data page (#/data)
+│   ├── src/App.jsx                  # Analytics dashboard, filters and game explorer
+│   ├── src/DataPage.jsx             # Start syncs / reclassification, run history
+│   ├── src/GameModal.jsx            # Board replay, eval chart and move breakdown
+│   └── Dockerfile, nginx.conf.template  # Local: Nginx serves the build and proxies /api/*
+└── terraform/                       # Google Cloud deployment; see terraform/README.md
+```
+
+### Local services & ports
+| Service | Container | Port | Description |
+| :--- | :--- | :--- | :--- |
+| **postgres** | `chess_insights_db` | `5432` | PostgreSQL 16, data in volume `chess_pgdata` |
+| **singlestore** | `chess_insights_s2` | `3306`, `8080`, `9000` | SingleStore dev container (profile/override), data in `chess_s2data`; Studio on `8080` |
+| **backend** | `chess_insights_api` | `8000` | FastAPI; applies idempotent schema migrations on startup |
+| **frontend** | `chess_insights_ui` | `3000` | React + Vite + Tailwind + Recharts, served by Nginx |
+| **jobs** | `chess_insights_jobs` | — | Always-on listener that executes runs started from the Data page |
+| **worker** | `chess_insights_worker` | — | One-off CLI runs (`--profile worker`, `./run-worker.sh`) |
+
+---
+
 ## REST API Reference
 
-The FastAPI backend exposes interactive Swagger docs at [http://localhost:8000/docs](http://localhost:8000/docs) and the following endpoints:
+Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs) (local).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Database connectivity check and total/analyzed game counts. |
-| `GET` | `/api/ratings-summary` | Latest and peak ratings per time class (`bullet`, `blitz`, `rapid`, `daily`). |
-| `GET` | `/api/openings` | Hierarchical list of opening families, ECO codes, and sub-variations with game counts. |
-| `GET` | `/api/insights` | Aggregated KPIs, distributions, opening breakdowns, phase move quality, and mistake stats for active filters. |
-| `GET` | `/api/games` | Paginated game list supporting all dashboard filter query parameters. |
-| `GET` | `/api/games/{game_id}` | Full game metadata, raw PGN, dual-scale accuracies, and ply-by-ply Stockfish evaluations. |
+| `GET` | `/api/health` | Liveness check; returns the active database backend. |
+| `GET` | `/api/ratings-summary` | Latest and peak ratings per time class. |
+| `GET` | `/api/openings` | Opening families, ECO codes and sub-variations with game counts. |
+| `GET` | `/api/insights` | Aggregated KPIs, distributions, openings, move quality and mistakes for the active filters. |
+| `GET` | `/api/games` | Paginated game list supporting all dashboard filters. |
+| `GET` | `/api/games/{game_id}` | Game metadata, PGN, accuracies and ply-by-ply evaluations. |
+| `GET` | `/api/admin/status` | Sync modes, signed-in user, admin rights, the active run and the 20 most recent runs. |
+| `POST` | `/api/admin/runs` | Start a run: `{"task": "sync", "mode": "latest" \| "full" \| "sync_only"}` or `{"task": "reclassify"}`. `409` if a run is active. |
+| `POST` | `/api/admin/runs/{run_id}/cancel` | Cancel a queued run. |
+
+With `AUTH_MODE=iap`, every endpoint except `/api/health` requires a valid IAP identity, and the `POST` endpoints require an admin email.
 
 ---
 
 ## Upgrading & Maintenance
 
-When pulling the latest changes from the repository:
-1. Pull the latest updates (your `.env` and Docker volume `chess_pgdata` remain intact):
-   ```bash
-   git pull origin main
-   ```
-2. Rebuild and restart the application containers:
-   ```bash
-   docker compose up -d --build backend frontend
-   ```
-   *(The backend automatically applies any new database column migrations on startup.)*
-3. If `ingest.py` was updated, rebuild and run the worker:
-   ```bash
-   ./run-worker.sh 4
-   ```
+**Local:**
+```bash
+git pull origin main
+docker compose up -d --build            # add --env-file .env.cloud for Option 3
+```
+The backend applies any new database columns on startup.
+
+**Google Cloud:**
+```bash
+git pull origin main
+cd terraform && ./deploy.sh
+```
 
 ---
 
 ## Troubleshooting
 
-* **Worker exits with `EngineTerminatedError: engine process died unexpectedly (exit code: -9)`:**
-  * **Cause:** Linux OOM killer terminated Stockfish because `ANALYSIS_WORKERS × ENGINE_HASH_MB` exceeded available Docker RAM (e.g., 11 workers × 512 MB = 5.6 GB hash + ~1 GB NNUE weights).
-  * **Fix:** Lower `ENGINE_HASH_MB=32` (or `64`) and `ANALYSIS_WORKERS=4` (or `6`) in `.env`. At `ENGINE_NODES=25000`, 32 MB hash per worker provides full search speed while keeping total RAM under ~700 MB.
-* **No games appear after running `docker compose up`:**
-  * `docker compose up` starts the database, API, and UI, while ingestion runs under the `worker` profile. Run `./run-worker.sh 4` to populate the database.
-* **Chess.com API rate-limiting (`HTTP 429` or `403`):**
-  * Ensure `CONTACT_EMAIL` is set to a valid email address in `.env`. `ingest.py` automatically throttles requests and retries transient HTTP 429/5xx responses with exponential backoff.
-* **Port `3000`, `8000`, or `5432` already in use:**
-  * Edit the left-hand host port mappings in `docker-compose.yml` (for example, `"3005:80"` for the frontend) and run `docker compose up -d`.
+* **Worker exits with `EngineTerminatedError … (exit code: -9)`:** the Linux OOM killer stopped Stockfish because `ANALYSIS_WORKERS × ENGINE_HASH_MB` exceeded Docker's memory. Lower `ENGINE_HASH_MB` (e.g. `64`) and `ANALYSIS_WORKERS` (e.g. `4`).
+* **No games after `docker compose up`:** ingestion only runs when requested. Use **Data → Start sync** (or `./run-worker.sh 4`).
+* **Data page run stays *queued* locally:** the `jobs` service isn't running. Start it with `docker compose up -d jobs`.
+* **Chess.com `HTTP 429` / `403`:** set a real `CONTACT_EMAIL`. Requests are throttled and retried automatically.
+* **SingleStore container restarts with `Fatal glibc error: CPU does not support x86-64-v3` (Apple Silicon):** `singlestoredb-dev` images after `0.2.62` require x86-64-v3 (AVX2), which neither QEMU nor Rosetta provides. Set `SINGLESTORE_IMAGE_TAG=0.2.62` (engine 9.0), or use a SingleStore Free Shared Tier workspace (Option 3).
+* **A container dies with `Illegal instruction` (Apple Silicon):** `cryptography` 47+ arm64 wheels crash in Linux VMs on Apple Silicon. `backend/requirements.txt` pins `cryptography<47`; keep that pin.
+* **Cloud SingleStore `Access denied`:** URL-encode the password in the DSN and keep `?ssl_verify_cert=true&ssl_verify_identity=true`; free-tier users require TLS.
+* **`In order to use shared tier you need to select a database by default`:** the DSN must name the workspace database after the port.
+* **Google Cloud deployment issues** (sign-in errors, Cloud Build permissions, worker failures): see [terraform/README.md → Troubleshooting](terraform/README.md#troubleshooting).
+* **Port `3000`, `8000` or `5432` in use:** change the left-hand port mappings in `docker-compose.yml` (e.g. `"3005:80"`).
