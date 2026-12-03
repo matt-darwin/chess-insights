@@ -38,6 +38,11 @@ import TimeInsights from "./TimeInsights";
 import OpeningFamiliesTable from "./OpeningFamiliesTable";
 import useChartHeight from "./useChartHeight";
 
+// Initial date range: the last 7 days keeps the first dashboard load quick.
+const DEFAULT_DAYS = 7;
+// "Last N games" options for the game-by-game charts (these ignore the date range).
+const GAME_COUNT_OPTIONS = [50, 100, 200, 500];
+
 const DATE_PRESETS = [
   { label: "7D", days: 7 },
   { label: "30D", days: 30 },
@@ -201,7 +206,7 @@ export default function App() {
   const [filters, setFilters] = useState({
     time_class: "all",
     color: "all",
-    days: 0,
+    days: DEFAULT_DAYS,
     start_date: "",
     end_date: "",
     eco_code: "",
@@ -225,6 +230,8 @@ export default function App() {
   });
 
   const [trendMode, setTrendMode] = useState("auto"); // 'auto' | 'game'
+  const [trendGames, setTrendGames] = useState(100); // game-by-game: last N games
+  const [drillGames, setDrillGames] = useState(100); // rating drill-down: last N games
   const [moveQualitySide, setMoveQualitySide] = useState("me"); // 'me' | 'opp'
   const [gameResultFilter, setGameResultFilter] = useState("all");
   const [gameSearch, setGameSearch] = useState("");
@@ -244,7 +251,7 @@ export default function App() {
     setLoadingColorSlices((prev) => ({ ...prev, [targetColor]: true }));
     try {
       const res = await fetch(
-        `/api/insights?${buildQueryParams({ color: targetColor, trend_granularity: trendMode })}`
+        `/api/insights?${buildQueryParams({ color: targetColor, trend_granularity: trendMode, trend_games: trendGames })}`
       );
       const json = await res.json();
       setColorSlices((prev) => ({ ...prev, [targetColor]: json }));
@@ -311,6 +318,7 @@ export default function App() {
         color: filters.color,
         days: String(filters.days),
         drill_time_class: targetTc,
+        recent_games: String(drillGames),
       });
       if (filters.start_date) params.set("start_date", filters.start_date);
       if (filters.end_date) params.set("end_date", filters.end_date);
@@ -343,7 +351,7 @@ export default function App() {
     setLoading(true);
     try {
       const res = await fetch(
-        `/api/insights?${buildQueryParams({ trend_granularity: trendMode })}`
+        `/api/insights?${buildQueryParams({ trend_granularity: trendMode, trend_games: trendGames })}`
       );
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
@@ -382,7 +390,7 @@ export default function App() {
 
   useEffect(() => {
     fetchRatingsSummary(drillTimeClass || "blitz");
-  }, [filters.color, filters.days, filters.start_date, filters.end_date, filters.accuracy_scale, drillTimeClass]);
+  }, [filters.color, filters.days, filters.start_date, filters.end_date, filters.accuracy_scale, drillTimeClass, drillGames]);
 
   useEffect(() => {
     fetchOpeningsHierarchy();
@@ -394,7 +402,7 @@ export default function App() {
     setLoadingColorSlices({});
     setBrilliantPage(0);
     fetchInsights();
-  }, [filters, trendMode]);
+  }, [filters, trendMode, trendGames]);
 
   useEffect(() => {
     fetchGames(0);
@@ -421,7 +429,7 @@ export default function App() {
     setFilters({
       time_class: "all",
       color: "all",
-      days: 0,
+      days: DEFAULT_DAYS,
       start_date: "",
       end_date: "",
       eco_code: "",
@@ -483,7 +491,7 @@ export default function App() {
   const hasActiveFilters =
     filters.time_class !== "all" ||
     filters.color !== "all" ||
-    filters.days !== 0 ||
+    (!isCustomRange && filters.days !== DEFAULT_DAYS) ||
     isCustomRange ||
     Boolean(filters.eco_code) ||
     filters.opening_family !== "all" ||
@@ -1155,9 +1163,12 @@ export default function App() {
                               : "text-slate-300 hover:text-white"
                           }`}
                         >
-                          Last 100 Games
+                          Last {drillGames} Games
                         </button>
                       </div>
+                      {drillChartMode === "games" && (
+                        <GameCountToggle value={drillGames} onChange={setDrillGames} />
+                      )}
                     </div>
                   </div>
 
@@ -1321,7 +1332,7 @@ export default function App() {
                   </h3>
                   {trend_granularity === "game" && (
                     <p className="text-[11px] text-slate-400">
-                      Showing up to 250 most recent matching games · Click any point to replay
+                      Last {data?.trend_games ?? trendGames} matching games (ignores the date range) · Click any point to replay
                     </p>
                   )}
                 </div>
@@ -1354,6 +1365,9 @@ export default function App() {
                     Game-by-Game
                   </button>
                   </div>
+                  {trendMode === "game" && (
+                    <GameCountToggle value={trendGames} onChange={setTrendGames} />
+                  )}
                 </div>
               </div>
 
@@ -3147,6 +3161,31 @@ export default function App() {
           onClose={() => setSelectedGameId(null)}
         />
       )}
+    </div>
+  );
+}
+
+function GameCountToggle({ value, onChange }) {
+  return (
+    <div
+      className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700 text-xs"
+      role="group"
+      aria-label="Number of recent games"
+      title="Show the last N games (ignores the date range)"
+    >
+      {GAME_COUNT_OPTIONS.map((n) => (
+        <button
+          key={n}
+          type="button"
+          onClick={() => onChange(n)}
+          aria-pressed={value === n}
+          className={`px-2 py-1 rounded-md font-medium transition cursor-pointer ${
+            value === n ? "bg-sky-600 text-white" : "text-slate-300 hover:text-white"
+          }`}
+        >
+          {n}
+        </button>
+      ))}
     </div>
   );
 }
