@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import hmac
 import math
 import os
@@ -170,13 +171,22 @@ OPP_ACC_EXPR = OPP_CHESSCOM_EXPR
 ACC_DIFF_EXPR = f"({PLAYER_ACC_EXPR} - {OPP_ACC_EXPR})"
 
 
-def build_game_move_stats_sql(game_id_filter: str = "") -> str:
+def build_game_move_stats_sql(game_id_filter: str = "", scope_sql: str = "") -> str:
     """
     Pre-aggregate move-level signals per game_id in a single pass.
     Avoids correlated subqueries with LIMIT 1 or nested LAG() so queries
     execute cleanly and co-located on both PostgreSQL and SingleStore.
+
+    scope_sql: optional parameter-free condition on `mv` restricting which games are
+    aggregated (e.g. a date window). Callers must ensure it covers every game their
+    outer query can select, since the result is LEFT JOINed per game.
     """
-    where_mv = f"WHERE mv.game_id = {game_id_filter}" if game_id_filter else ""
+    if game_id_filter:
+        where_mv = f"WHERE mv.game_id = {game_id_filter}"
+    elif scope_sql:
+        where_mv = f"WHERE {scope_sql}"
+    else:
+        where_mv = ""
     return f"""
     SELECT
         m.game_id,
@@ -241,6 +251,33 @@ def build_game_move_stats_sql(game_id_filter: str = "") -> str:
 
 
 GAME_MOVE_STATS_SQL = build_game_move_stats_sql()
+
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def scoped_game_move_stats_sql(days: Optional[int], start_date: Optional[str], end_date: Optional[str]) -> str:
+    """Move stats limited to games in the date window (plus a day of slack either side).
+
+    Aggregating only those games instead of all ~1.4M moves makes date-filtered dashboards
+    much faster. Literals are computed here (never taken from user input), so the SQL stays
+    parameter-free. Falls back to the unscoped version when no usable date filter is set.
+    """
+    conds = []
+    if days and days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=int(days) + 1)
+        conds.append(f"gs.played_at >= '{cutoff:%Y-%m-%d %H:%M:%S}'")
+    else:
+        if start_date and _ISO_DATE.match(start_date):
+            start = datetime.strptime(start_date, "%Y-%m-%d") - timedelta(days=1)
+            conds.append(f"gs.played_at >= '{start:%Y-%m-%d}'")
+        if end_date and _ISO_DATE.match(end_date):
+            end = datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=2)
+            conds.append(f"gs.played_at < '{end:%Y-%m-%d}'")
+    if not conds:
+        return GAME_MOVE_STATS_SQL
+    return build_game_move_stats_sql(
+        scope_sql=f"mv.game_id IN (SELECT gs.game_id FROM games gs WHERE {' AND '.join(conds)})"
+    )
 
 
 def resolve_acc_exprs(accuracy_scale: Optional[str] = "chesscom") -> tuple[str, str, str]:
@@ -786,6 +823,7 @@ def get_ratings_summary(
     end_date: Optional[str] = Query(None),
     drill_time_class: Optional[str] = Query("blitz"),
     accuracy_scale: Optional[str] = Query("chesscom"),
+    recent_games: int = Query(100, ge=10, le=1000),
 ):
     p_acc_expr, o_acc_expr, diff_acc_expr = resolve_acc_exprs(accuracy_scale)
     with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
@@ -937,6 +975,18 @@ def get_ratings_summary(
 
             daily_series = list(daily_map.values())
 
+            # "Last N games" ignores the date range (keeps the colour filter).
+            db.execute(
+                cur,
+                f"""
+                SELECT g.game_id, g.played_at, g.result, g.player_rating, g.opening_name
+                FROM games g
+                WHERE g.time_class = %s AND g.player_rating IS NOT NULL {color_clause}
+                ORDER BY g.played_at DESC, g.game_id DESC
+                LIMIT %s
+                """,
+                [target_tc, *base_params, int(recent_games)],
+            )
             recent_games_series = [
                 {
                     "game_id": g["game_id"],
@@ -946,8 +996,7 @@ def get_ratings_summary(
                     "result": g["result"],
                     "opening_name": g["opening_name"],
                 }
-                for g in target_games[-100:]
-                if g["player_rating"] is not None
+                for g in reversed(cur.fetchall())
             ]
 
     return {
@@ -988,15 +1037,45 @@ def _compute_insights_payload(
     endgame_entry: Optional[str],
     opp_rating_bucket: Optional[str],
     trend_granularity: Optional[str],
+    trend_games: int = 100,
 ):
     p_acc_expr, o_acc_expr, diff_acc_expr = resolve_acc_exprs(accuracy_scale)
     diff_expr = diff_acc_expr
+    # Per-game move stats restricted to the date window (the "last N games" trend, which
+    # ignores dates, keeps the full GAME_MOVE_STATS_SQL).
+    gms_sql = scoped_game_move_stats_sql(days, start_date, end_date)
     where_sql, params = build_filters(
         time_class,
         color,
         days,
         start_date,
         end_date,
+        eco_code,
+        opening_family,
+        opening_name,
+        my_acc_bucket,
+        opp_acc_bucket,
+        acc_diff_bucket,
+        loss_cause,
+        win_cause,
+        win_termination,
+        game_flow,
+        move_bucket,
+        accuracy_scale,
+        mistake_move_num,
+        mistake_move_san,
+        mistake_classification,
+        end_phase,
+        endgame_entry,
+        opp_rating_bucket,
+    )
+    # "Last N games" ignores the date range (keeps every other filter).
+    nodate_where_sql, nodate_params = build_filters(
+        time_class,
+        color,
+        0,
+        None,
+        None,
         eco_code,
         opening_family,
         opening_name,
@@ -1034,7 +1113,7 @@ def _compute_insights_payload(
                     ROUND(100.0 * COUNT(CASE WHEN g.result = 'loss' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS loss_rate,
                     {db.sql_round(f"AVG({MOVE_COUNT_EXPR})", 1, backend=DB_BACKEND)} AS avg_moves
                 FROM games g
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                 """,
                 params,
@@ -1052,7 +1131,7 @@ def _compute_insights_payload(
                     {db.sql_round(f"AVG({p_acc_expr})", 1, backend=DB_BACKEND)} AS accuracy,
                     {db.sql_round(f"AVG({o_acc_expr})", 1, backend=DB_BACKEND)} AS opp_accuracy
                 FROM games g
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                 GROUP BY g.hour_of_day
                 ORDER BY g.hour_of_day
@@ -1084,7 +1163,7 @@ def _compute_insights_payload(
                     {db.sql_round(f"AVG(({PLAYER_CHESSCOM_EXPR}) - ({OPP_CHESSCOM_EXPR}))", 1, backend=DB_BACKEND)} AS chesscom_acc_diff,
                     {db.sql_round(f"AVG(({PLAYER_LICHESS_EXPR}) - ({OPP_LICHESS_EXPR}))", 1, backend=DB_BACKEND)} AS lichess_acc_diff
                 FROM games g
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql} AND g.opening_name IS NOT NULL AND g.opening_name != 'Unknown'
                 GROUP BY g.player_color, g.eco_code, g.opening_name
                 ORDER BY games DESC, g.player_color, g.eco_code, g.opening_name
@@ -1184,7 +1263,7 @@ def _compute_insights_payload(
                     COUNT(*) AS count
                 FROM moves m
                 JOIN games g ON g.game_id = m.game_id
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                 GROUP BY m.is_player, m.phase, m.classification
                 """,
@@ -1203,7 +1282,7 @@ def _compute_insights_payload(
                         f"""
                         SELECT {db.sql_epoch_diff_days('MAX(g.played_at)', 'MIN(g.played_at)', backend=DB_BACKEND)} AS span_days
                         FROM games g
-                        LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                        LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                         WHERE {where_sql}
                         """,
                         params,
@@ -1233,13 +1312,13 @@ def _compute_insights_payload(
                             g.opening_name
                         FROM games g
                         LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
-                        WHERE {where_sql}
+                        WHERE {nodate_where_sql}
                         ORDER BY g.played_at DESC, g.game_id DESC
-                        LIMIT 250
+                        LIMIT %s
                     ) recent_games
                     ORDER BY played_at ASC
                     """,
-                    params,
+                    list(nodate_params) + [int(trend_games)],
                 )
                 trends = cur.fetchall()
             else:
@@ -1262,7 +1341,7 @@ def _compute_insights_payload(
                             g.player_rating,
                             g.played_at
                         FROM games g
-                        LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                        LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                         WHERE {where_sql}
                     ),
                     latest_ratings AS (
@@ -1305,7 +1384,7 @@ def _compute_insights_payload(
                     END AS termination,
                     COUNT(*) AS count
                 FROM games g
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                 GROUP BY 1, 2
                 ORDER BY count DESC, 1, 2
@@ -1323,7 +1402,7 @@ def _compute_insights_payload(
                     {WIN_TERM_EXPR} AS method,
                     COUNT(*) AS count
                 FROM games g
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql} AND g.result = 'win'
                 GROUP BY method
                 ORDER BY count DESC, 1
@@ -1340,7 +1419,7 @@ def _compute_insights_payload(
                     {LOSS_CAUSE_EXPR} AS cause,
                     COUNT(*) AS count
                 FROM games g
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql} AND g.result = 'loss'
                 GROUP BY cause
                 ORDER BY count DESC, 1
@@ -1357,7 +1436,7 @@ def _compute_insights_payload(
                     {WIN_CAUSE_EXPR} AS cause,
                     COUNT(*) AS count
                 FROM games g
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql} AND g.result = 'win'
                 GROUP BY cause
                 ORDER BY count DESC, 1
@@ -1377,7 +1456,7 @@ def _compute_insights_payload(
                     COUNT(CASE WHEN g.result = 'draw' THEN 1 END) AS draws,
                     COUNT(CASE WHEN g.result = 'loss' THEN 1 END) AS losses
                 FROM games g
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql} AND {GAME_FLOW_EXPR} != 'unanalyzed'
                 GROUP BY flow
                 ORDER BY count DESC, 1
@@ -1403,7 +1482,7 @@ def _compute_insights_payload(
                     ROUND(100.0 * COUNT(CASE WHEN g.result = 'loss' THEN 1 END) / NULLIF(COUNT(*), 0), 1) AS loss_pct
                 FROM moves m
                 JOIN games g ON g.game_id = m.game_id
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                   AND m.is_player = TRUE
                   AND m.phase = 'opening'
@@ -1493,7 +1572,7 @@ def _compute_insights_payload(
                             WHEN {diff_expr} > 10 THEN 5
                         END AS sort_order
                     FROM games g
-                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                    LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql} AND {diff_expr} IS NOT NULL
                 ) sub
                 GROUP BY bucket, sort_order
@@ -1544,7 +1623,7 @@ def _compute_insights_payload(
                                 WHEN {acc_expr} >= 90 THEN 6
                             END AS sort_order
                         FROM games g
-                        LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                        LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                         WHERE {where_sql} AND {acc_expr} IS NOT NULL
                     ) sub
                     GROUP BY bucket, filter_key, sort_order
@@ -1601,7 +1680,7 @@ def _compute_insights_payload(
                             WHEN {MOVE_COUNT_EXPR} >= 60 THEN 6
                         END AS sort_order
                     FROM games g
-                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                    LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql} AND {MOVE_COUNT_EXPR} IS NOT NULL
                 ) sub
                 GROUP BY bucket, filter_key, sort_order
@@ -1625,7 +1704,7 @@ def _compute_insights_payload(
                         g.opening_name,
                         g.result
                     FROM games g
-                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                    LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql}
                       AND g.analyzed = TRUE
                       AND EXISTS (
@@ -1743,7 +1822,7 @@ def _compute_insights_payload(
                     )''', 1, backend=DB_BACKEND)} AS avg_opening_move_accuracy
                 FROM moves m
                 JOIN games g ON g.game_id = m.game_id
-                LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
                   AND m.is_player = TRUE
                   AND m.phase = 'opening'
@@ -1771,7 +1850,7 @@ def _compute_insights_payload(
                         {MY_BOOK_MOVES_EXPR} AS my_book_moves,
                         {LEFT_BOOK_FIRST_EXPR} AS left_book_first
                     FROM games g
-                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                    LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql}
                 ) sub
                 GROUP BY who_left_first
@@ -1844,7 +1923,7 @@ def _compute_insights_payload(
                         {p_acc_expr} AS player_acc,
                         {END_PHASE_EXPR} AS ep
                     FROM games g
-                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                    LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql}
                 ) sub
                 WHERE ep IS NOT NULL
@@ -1880,7 +1959,7 @@ def _compute_insights_payload(
                         {p_acc_expr} AS player_acc,
                         {ENDGAME_ENTRY_EXPR} AS eg_state
                     FROM games g
-                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                    LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql}
                 ) sub
                 WHERE eg_state IN ('winning', 'level', 'behind')
@@ -1924,7 +2003,7 @@ def _compute_insights_payload(
                         {p_acc_expr} AS player_acc,
                         ({floor_expr} * 100) AS bucket_floor
                     FROM games g
-                    LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
+                    LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
                     WHERE {where_sql}
                       AND g.opponent_rating IS NOT NULL
                 ) sub
@@ -1943,6 +2022,7 @@ def _compute_insights_payload(
         "opp_move_quality": opp_move_quality,
         "trends": trends,
         "trend_granularity": effective_granularity,
+        "trend_games": trend_games,
         "terminations": terminations,
         "win_terminations": win_terminations,
         "loss_causes": loss_causes,
@@ -1987,6 +2067,7 @@ def get_insights(
     endgame_entry: Optional[str] = Query("all"),
     opp_rating_bucket: Optional[str] = Query("all"),
     trend_granularity: Optional[str] = Query("auto"),
+    trend_games: int = Query(100, ge=10, le=1000),
 ):
     try:
         with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
@@ -2016,6 +2097,7 @@ def get_insights(
                 endgame_entry,
                 opp_rating_bucket,
                 trend_granularity,
+                trend_games,
             )
     except Exception as e:
         import traceback
