@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -146,6 +146,26 @@ const WIN_TERM_META = {
   other: { label: "Other", color: "bg-slate-500" },
 };
 
+// How losses and draws ended (games.termination, from chess.com's result codes).
+const LOSS_TERM_META = {
+  resigned: { label: "Resigned", color: "bg-sky-400" },
+  checkmated: { label: "Checkmated", color: "bg-rose-500" },
+  timeout: { label: "Timeout / Flagged", color: "bg-amber-400" },
+  abandoned: { label: "Abandoned", color: "bg-purple-400" },
+  aborted: { label: "Aborted", color: "bg-slate-500" },
+  other: { label: "Other", color: "bg-slate-500" },
+};
+
+const DRAW_TERM_META = {
+  repetition: { label: "Repetition", color: "bg-sky-400" },
+  agreed: { label: "Agreed", color: "bg-emerald-500" },
+  stalemate: { label: "Stalemate", color: "bg-purple-400" },
+  insufficient: { label: "Insufficient Material", color: "bg-teal-400" },
+  timevsinsufficient: { label: "Timeout vs Insufficient Material", color: "bg-amber-400" },
+  "50move": { label: "50-Move Rule", color: "bg-indigo-400" },
+  other: { label: "Other", color: "bg-slate-500" },
+};
+
 const GAME_FLOW_META = {
   wire_to_wire_win: {
     label: "Took Lead & Never Let Go",
@@ -218,6 +238,7 @@ export default function App() {
     loss_cause: "all",
     win_cause: "all",
     win_termination: "all",
+    termination: "all",
     game_flow: "all",
     move_bucket: "all",
     end_phase: "all",
@@ -280,6 +301,20 @@ export default function App() {
     return data || {};
   };
 
+  // Loss/draw method filter: clears win-only filters (and the loss reason for draws) and
+  // points the games list at the matching result.
+  const selectTermination = (val) => {
+    const isDraw = Boolean(DRAW_TERM_META[val]);
+    setFilters({
+      ...filters,
+      termination: val,
+      win_cause: "all",
+      win_termination: "all",
+      loss_cause: isDraw ? "all" : filters.loss_cause,
+    });
+    if (val !== "all") setGameResultFilter(isDraw ? "draw" : "loss");
+  };
+
   const buildQueryParams = (extra = {}) => {
     const params = new URLSearchParams({
       time_class: filters.time_class,
@@ -293,6 +328,7 @@ export default function App() {
       loss_cause: filters.loss_cause,
       win_cause: filters.win_cause,
       win_termination: filters.win_termination,
+      termination: filters.termination,
       game_flow: filters.game_flow,
       move_bucket: filters.move_bucket,
       end_phase: filters.end_phase,
@@ -347,7 +383,13 @@ export default function App() {
     }
   };
 
+  // Filter clicks can overlap: only the latest request may update state, so a slow,
+  // older response (e.g. an unfiltered all-time load) can't overwrite a newer filter.
+  const insightsReq = useRef(0);
+  const gamesReq = useRef(0);
+
   const fetchInsights = async () => {
+    const reqId = ++insightsReq.current;
     setLoading(true);
     try {
       const res = await fetch(
@@ -357,18 +399,19 @@ export default function App() {
         throw new Error(`HTTP ${res.status}`);
       }
       const json = await res.json();
-      setData(json);
+      if (reqId === insightsReq.current) setData(json);
     } catch (err) {
       console.error("Failed to fetch insights:", err);
-      setData((prev) => prev || { summary: {} });
+      if (reqId === insightsReq.current) setData((prev) => prev || { summary: {} });
     } finally {
-      setLoading(false);
+      if (reqId === insightsReq.current) setLoading(false);
     }
   };
 
 
 
   const fetchGames = async (offset = 0) => {
+    const reqId = ++gamesReq.current;
     setGamesLoading(true);
     try {
       const params = buildQueryParams({
@@ -379,12 +422,13 @@ export default function App() {
       if (gameSearch.trim()) params.set("search", gameSearch.trim());
       const res = await fetch(`/api/games?${params}`);
       const json = await res.json();
+      if (reqId !== gamesReq.current) return;
       setGamesList(json);
       setPageOffset(offset);
     } catch (err) {
       console.error("Failed to fetch games:", err);
     } finally {
-      setGamesLoading(false);
+      if (reqId === gamesReq.current) setGamesLoading(false);
     }
   };
 
@@ -441,6 +485,7 @@ export default function App() {
       loss_cause: "all",
       win_cause: "all",
       win_termination: "all",
+      termination: "all",
       game_flow: "all",
       move_bucket: "all",
       end_phase: "all",
@@ -472,6 +517,8 @@ export default function App() {
     trends,
     trend_granularity,
     win_terminations,
+    loss_terminations,
+    draw_terminations,
     loss_causes,
     win_causes,
     game_flows,
@@ -502,6 +549,7 @@ export default function App() {
     filters.loss_cause !== "all" ||
     filters.win_cause !== "all" ||
     filters.win_termination !== "all" ||
+    filters.termination !== "all" ||
     filters.game_flow !== "all" ||
     filters.move_bucket !== "all" ||
     filters.end_phase !== "all" ||
@@ -518,7 +566,6 @@ export default function App() {
 
   const totalLosses = (loss_causes || []).reduce((acc, r) => acc + r.count, 0) || 1;
   const totalWins = (win_causes || []).reduce((acc, r) => acc + r.count, 0) || 1;
-  const totalWinTerms = (win_terminations || []).reduce((acc, r) => acc + r.count, 0) || 1;
   const totalFlows = (game_flows || []).reduce((acc, r) => acc + r.count, 0) || 1;
   const avgDiff = summary?.avg_acc_diff;
   const activeMoveQuality = moveQualitySide === "me" ? move_quality : opp_move_quality;
@@ -782,7 +829,7 @@ export default function App() {
                 value={filters.win_cause}
                 onChange={(e) => {
                   const val = e.target.value;
-                  setFilters({ ...filters, win_cause: val, loss_cause: "all" });
+                  setFilters({ ...filters, win_cause: val, loss_cause: "all", termination: "all" });
                   if (val !== "all") setGameResultFilter("win");
                 }}
                 className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
@@ -801,7 +848,7 @@ export default function App() {
                 value={filters.win_termination}
                 onChange={(e) => {
                   const val = e.target.value;
-                  setFilters({ ...filters, win_termination: val, loss_cause: "all" });
+                  setFilters({ ...filters, win_termination: val, loss_cause: "all", termination: "all" });
                   if (val !== "all") setGameResultFilter("win");
                 }}
                 className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
@@ -815,12 +862,43 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Loss/Draw Method:</span>
+              <select
+                value={filters.termination}
+                onChange={(e) => selectTermination(e.target.value)}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
+              >
+                <option value="all">All</option>
+                <optgroup label="Losses">
+                  {Object.entries(LOSS_TERM_META)
+                    .filter(([k]) => k !== "other")
+                    .map(([k, m]) => (
+                      <option key={k} value={k}>{m.label}</option>
+                    ))}
+                </optgroup>
+                <optgroup label="Draws">
+                  {Object.entries(DRAW_TERM_META)
+                    .filter(([k]) => k !== "other")
+                    .map(([k, m]) => (
+                      <option key={k} value={k}>{m.label}</option>
+                    ))}
+                </optgroup>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5">
               <span className="text-slate-400">Loss Reason:</span>
               <select
                 value={filters.loss_cause}
                 onChange={(e) => {
                   const val = e.target.value;
-                  setFilters({ ...filters, loss_cause: val, win_cause: "all", win_termination: "all" });
+                  setFilters({
+                    ...filters,
+                    loss_cause: val,
+                    win_cause: "all",
+                    win_termination: "all",
+                    termination: DRAW_TERM_META[filters.termination] ? "all" : filters.termination,
+                  });
                   if (val !== "all") setGameResultFilter("loss");
                 }}
                 className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none"
@@ -1626,8 +1704,8 @@ export default function App() {
             );
           })()}
 
-          {/* Row 2: Why I Won, Win Outcomes, & Why I Lost */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 short:grid-cols-2 gap-6 short:gap-3">
+          {/* Row 2: Why I Won & Why I Lost */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 short:grid-cols-2 gap-6 short:gap-3">
             {(() => {
               const localWinCauses = getChartSlice("win_causes").win_causes || [];
               const localTotalWins = localWinCauses.reduce((acc, r) => acc + r.count, 0) || 1;
@@ -1660,7 +1738,7 @@ export default function App() {
                         key={wc.cause}
                         onClick={() => {
                           const next = isSelected ? "all" : wc.cause;
-                          setFilters({ ...filters, win_cause: next, loss_cause: "all" });
+                          setFilters({ ...filters, win_cause: next, loss_cause: "all", termination: "all" });
                           if (next !== "all") setGameResultFilter("win");
                         }}
                         className={`p-2.5 rounded-xl border transition cursor-pointer ${
@@ -1673,65 +1751,6 @@ export default function App() {
                           <span className="font-medium text-slate-200">{meta.label}</span>
                           <span className="font-mono text-slate-300">
                             {wc.count} ({pct}%)
-                          </span>
-                        </div>
-                        <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
-                          <div className={`h-full ${meta.color}`} style={{ width: `${pct}%` }} />
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </ChartCard>
-              );
-            })()}
-
-            {(() => {
-              const localWinTerms = getChartSlice("win_terminations").win_terminations || [];
-              const localTotalWinTerms = localWinTerms.reduce((acc, r) => acc + r.count, 0) || 1;
-              return (
-            <ChartCard
-              title="Win Outcomes (Click to filter)"
-              headerRight={
-                <ChartColorToggle
-                  value={chartColors.win_terminations || "all"}
-                  onChange={(v) => setChartColor("win_terminations", v)}
-                  globalColor={filters.color}
-                />
-              }
-            >
-              <div className="space-y-2.5">
-                {localWinTerms.length === 0 ? (
-                  <p className="text-sm text-slate-500 py-8 text-center">
-                    No wins in the selected filter range.
-                  </p>
-                ) : (
-                  localWinTerms.map((wt) => {
-                    const meta = WIN_TERM_META[wt.method] || {
-                      label: wt.method,
-                      color: "bg-slate-500",
-                    };
-                    const pct = Math.round((1000 * wt.count) / localTotalWinTerms) / 10;
-                    const isSelected = filters.win_termination === wt.method;
-                    return (
-                      <div
-                        key={wt.method}
-                        onClick={() => {
-                          const next = isSelected ? "all" : wt.method;
-                          setFilters({ ...filters, win_termination: next, loss_cause: "all" });
-                          if (next !== "all") setGameResultFilter("win");
-                        }}
-                        className={`p-2.5 rounded-xl border transition cursor-pointer ${
-                          isSelected
-                            ? "bg-slate-800 border-emerald-500"
-                            : "bg-slate-800/50 border-slate-800 hover:bg-slate-800"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between text-xs mb-1.5">
-                          <span className="font-medium text-slate-200">{meta.label}</span>
-                          <span className="font-mono text-slate-300">
-                            {wt.count} ({pct}%)
                           </span>
                         </div>
                         <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
@@ -1783,6 +1802,7 @@ export default function App() {
                             loss_cause: next,
                             win_cause: "all",
                             win_termination: "all",
+                            termination: DRAW_TERM_META[filters.termination] ? "all" : filters.termination,
                           });
                           if (next !== "all") setGameResultFilter("loss");
                         }}
@@ -1809,6 +1829,50 @@ export default function App() {
             </ChartCard>
               );
             })()}
+          </div>
+
+          {/* Row 2A: How games ended - wins, losses and draws */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 short:grid-cols-3 gap-6 short:gap-3">
+            <OutcomeCard
+              title="Win Outcomes (Click to filter)"
+              chartKey="win_terminations"
+              rows={getChartSlice("win_terminations").win_terminations}
+              meta={WIN_TERM_META}
+              emptyText="No wins in the selected filter range."
+              selected={filters.win_termination}
+              onSelect={(method) => {
+                const next = filters.win_termination === method ? "all" : method;
+                setFilters({ ...filters, win_termination: next, loss_cause: "all", termination: "all" });
+                if (next !== "all") setGameResultFilter("win");
+              }}
+              chartColors={chartColors}
+              setChartColor={setChartColor}
+              globalColor={filters.color}
+            />
+            <OutcomeCard
+              title="Loss Outcomes (Click to filter)"
+              chartKey="loss_terminations"
+              rows={getChartSlice("loss_terminations").loss_terminations}
+              meta={LOSS_TERM_META}
+              emptyText="No losses in the selected filter range."
+              selected={filters.termination}
+              onSelect={(method) => selectTermination(filters.termination === method ? "all" : method)}
+              chartColors={chartColors}
+              setChartColor={setChartColor}
+              globalColor={filters.color}
+            />
+            <OutcomeCard
+              title="Draw Outcomes (Click to filter)"
+              chartKey="draw_terminations"
+              rows={getChartSlice("draw_terminations").draw_terminations}
+              meta={DRAW_TERM_META}
+              emptyText="No draws in the selected filter range."
+              selected={filters.termination}
+              onSelect={(method) => selectTermination(filters.termination === method ? "all" : method)}
+              chartColors={chartColors}
+              setChartColor={setChartColor}
+              globalColor={filters.color}
+            />
           </div>
 
           {/* Row 2B: Game Dynamics & Lead Trajectory Breakdown */}
@@ -2994,6 +3058,10 @@ export default function App() {
                           >
                             {g.result === "win" && winTermMeta
                               ? `Win (${winTermMeta.label})`
+                              : g.result === "loss" && LOSS_TERM_META[g.termination]
+                              ? `Loss (${LOSS_TERM_META[g.termination].label})`
+                              : g.result === "draw" && DRAW_TERM_META[g.termination]
+                              ? `Draw (${DRAW_TERM_META[g.termination].label})`
                               : g.result}
                           </span>
                           {g.result === "win" && winMeta && (
@@ -3242,6 +3310,57 @@ function ChartColorToggle({ value = "all", onChange, globalColor = "all" }) {
         );
       })}
     </div>
+  );
+}
+
+// Clickable bar list of how games ended (win, loss or draw methods).
+function OutcomeCard({ title, chartKey, rows, meta, emptyText, selected, onSelect, chartColors, setChartColor, globalColor }) {
+  const list = rows || [];
+  const total = list.reduce((acc, r) => acc + r.count, 0) || 1;
+  return (
+    <ChartCard
+      title={title}
+      headerRight={
+        <ChartColorToggle
+          value={chartColors[chartKey] || "all"}
+          onChange={(v) => setChartColor(chartKey, v)}
+          globalColor={globalColor}
+        />
+      }
+    >
+      <div className="space-y-2.5">
+        {list.length === 0 ? (
+          <p className="text-sm text-slate-500 py-8 text-center">{emptyText}</p>
+        ) : (
+          list.map((row) => {
+            const m = meta[row.method] || { label: row.method, color: "bg-slate-500" };
+            const pct = Math.round((1000 * row.count) / total) / 10;
+            const isSelected = selected === row.method;
+            return (
+              <div
+                key={row.method}
+                onClick={() => onSelect(row.method)}
+                className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                  isSelected
+                    ? "bg-slate-800 border-emerald-500"
+                    : "bg-slate-800/50 border-slate-800 hover:bg-slate-800"
+                }`}
+              >
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="font-medium text-slate-200">{m.label}</span>
+                  <span className="font-mono text-slate-300">
+                    {row.count} ({pct}%)
+                  </span>
+                </div>
+                <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                  <div className={`h-full ${m.color}`} style={{ width: `${pct}%` }} />
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </ChartCard>
   );
 }
 

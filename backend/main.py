@@ -583,6 +583,7 @@ def build_filters(
     end_phase: Optional[str] = None,
     endgame_entry: Optional[str] = None,
     opp_rating_bucket: Optional[str] = None,
+    termination: Optional[str] = None,
 ):
     clauses = ["1=1"]
     params = []
@@ -638,6 +639,11 @@ def build_filters(
     if win_termination and win_termination != "all":
         clauses.append(f"{WIN_TERM_EXPR} = %s")
         params.append(win_termination)
+    if termination and termination != "all":
+        # How a loss or draw ended (resigned, checkmated, timeout, repetition, agreed, ...).
+        # Loss and draw values don't overlap, so the value alone identifies the result.
+        clauses.append("g.result <> 'win' AND g.termination = %s")
+        params.append(termination)
     if game_flow and game_flow != "all":
         clauses.append(f"{GAME_FLOW_EXPR} = %s")
         params.append(game_flow)
@@ -1038,6 +1044,7 @@ def _compute_insights_payload(
     opp_rating_bucket: Optional[str],
     trend_granularity: Optional[str],
     trend_games: int = 100,
+    termination: Optional[str] = None,
 ):
     p_acc_expr, o_acc_expr, diff_acc_expr = resolve_acc_exprs(accuracy_scale)
     diff_expr = diff_acc_expr
@@ -1068,6 +1075,7 @@ def _compute_insights_payload(
         end_phase,
         endgame_entry,
         opp_rating_bucket,
+        termination=termination,
     )
     # "Last N games" ignores the date range (keeps every other filter).
     nodate_where_sql, nodate_params = build_filters(
@@ -1094,6 +1102,7 @@ def _compute_insights_payload(
         end_phase,
         endgame_entry,
         opp_rating_bucket,
+        termination=termination,
     )
 
     if True:
@@ -1410,6 +1419,29 @@ def _compute_insights_payload(
                 params,
             )
             win_terminations = cur.fetchall()
+
+            # 6c. Loss and draw outcomes (how non-wins ended: resigned, checkmated, timeout,
+            # abandoned / repetition, agreed, stalemate, insufficient material, ...)
+            outcome_rows = {"loss": [], "draw": []}
+            db.execute(
+                cur,
+                f"""
+                SELECT
+                    g.result,
+                    COALESCE(g.termination, 'other') AS method,
+                    COUNT(*) AS count
+                FROM games g
+                LEFT JOIN ({gms_sql}) gms ON gms.game_id = g.game_id
+                WHERE {where_sql} AND g.result IN ('loss', 'draw')
+                GROUP BY g.result, COALESCE(g.termination, 'other')
+                ORDER BY count DESC, 2
+                """,
+                params,
+            )
+            for row in cur.fetchall():
+                outcome_rows[row["result"]].append({"method": row["method"], "count": row["count"]})
+            loss_terminations = outcome_rows["loss"]
+            draw_terminations = outcome_rows["draw"]
 
             # 7. Loss Cause Attribution
             db.execute(
@@ -2025,6 +2057,8 @@ def _compute_insights_payload(
         "trend_games": trend_games,
         "terminations": terminations,
         "win_terminations": win_terminations,
+        "loss_terminations": loss_terminations,
+        "draw_terminations": draw_terminations,
         "loss_causes": loss_causes,
         "win_causes": win_causes,
         "game_flows": game_flows,
@@ -2057,6 +2091,7 @@ def get_insights(
     loss_cause: Optional[str] = Query("all"),
     win_cause: Optional[str] = Query("all"),
     win_termination: Optional[str] = Query("all"),
+    termination: Optional[str] = Query("all"),
     game_flow: Optional[str] = Query("all"),
     move_bucket: Optional[str] = Query("all"),
     accuracy_scale: Optional[str] = Query("chesscom"),
@@ -2098,6 +2133,7 @@ def get_insights(
                 opp_rating_bucket,
                 trend_granularity,
                 trend_games,
+                termination=termination,
             )
     except Exception as e:
         import traceback
@@ -2130,6 +2166,7 @@ def time_filter_scope(
     loss_cause: Optional[str] = Query("all"),
     win_cause: Optional[str] = Query("all"),
     win_termination: Optional[str] = Query("all"),
+    termination: Optional[str] = Query("all"),
     game_flow: Optional[str] = Query("all"),
     move_bucket: Optional[str] = Query("all"),
     accuracy_scale: Optional[str] = Query("chesscom"),
@@ -2146,6 +2183,7 @@ def time_filter_scope(
         my_acc_bucket, opp_acc_bucket, acc_diff_bucket, loss_cause, win_cause, win_termination,
         game_flow, move_bucket, accuracy_scale, mistake_move_num, mistake_move_san,
         mistake_classification, end_phase, endgame_entry, opp_rating_bucket,
+        termination=termination,
     )
     gms_join = f" LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id" if "gms." in where_sql else ""
     base_where = f"({where_sql}) AND g.time_class <> 'daily' AND m.time_spent_sec IS NOT NULL"
@@ -2418,6 +2456,7 @@ def list_games(
     loss_cause: Optional[str] = Query("all"),
     win_cause: Optional[str] = Query("all"),
     win_termination: Optional[str] = Query("all"),
+    termination: Optional[str] = Query("all"),
     game_flow: Optional[str] = Query("all"),
     move_bucket: Optional[str] = Query("all"),
     accuracy_scale: Optional[str] = Query("chesscom"),
@@ -2458,6 +2497,7 @@ def list_games(
         end_phase,
         endgame_entry,
         opp_rating_bucket,
+        termination=termination,
     )
     if result and result != "all":
         where_sql += " AND g.result = %s"
