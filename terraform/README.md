@@ -123,6 +123,8 @@ db_backend  = "postgres"
 manage_neon = true
 ```
 
+**Optional AI coach (Google Gemini):** create a key at [Google AI Studio](https://aistudio.google.com/apikey), choosing this project, and put it in `../.env.cloud` or `../.env` as `GEMINI_API_KEY=...`. `deploy.sh` picks it up from there; alternatively set `gemini_api_key = "..."` in `terraform.tfvars` or `TF_VAR_gemini_api_key`. It is stored in Secret Manager and only the app service can read it. `gemini_model`, `gemini_fallback_models` and `gemini_deep_model` (the on-request Deep review) choose the models. Without a key the AI buttons are hidden. Only `admin_emails` see and can use them.
+
 Other useful settings (see `variables.tf`): `region` (default `us-east4`), `worker_cpu` / `worker_memory` / `analysis_workers`, `enable_scheduler` / `scheduler_cron` / `scheduler_time_zone`.
 
 ---
@@ -211,7 +213,8 @@ For one person's usage this normally stays within the free tiers:
 | Cloud Run (app + worker job) | 180k vCPU-seconds and 360k GiB-seconds per month | Daily syncs of a few minutes on 8 vCPU ≈ 45k vCPU-s/month; a full re-analysis of ~22k games ≈ 1¾ h ≈ 50k vCPU-s (about $1 if past the free tier); *Reclassify moves* ≈ 1k |
 | Cloud Build | 2,500 build-minutes per month | ~2 minutes per deploy |
 | Artifact Registry | 0.5 GB storage | Cleanup keeps 3 versions per image |
-| Secret Manager, IAP, Cloud Scheduler | 6 secret versions / free / 3 jobs | 1 secret / 1 service / ≤1 job |
+| Secret Manager, IAP, Cloud Scheduler | 6 secret versions / free / 3 jobs | 2 secrets (DSN, Gemini key) / 1 service / ≤1 job |
+| Gemini API (optional AI coach) | Free tier: per-minute and daily request limits per project | One request per review; saved reviews are reused for free |
 | SingleStore Free Shared Tier / Neon free tier | Free | ~40 MB for 22k games |
 
 Outbound traffic to the database is a few MB per month. Check current pricing pages before relying on these numbers.
@@ -225,11 +228,11 @@ Outbound traffic to the database is a few MB per month. Check current pricing pa
 
   | File | Contains |
   | :--- | :--- |
-  | `terraform.tfvars` | Database DSN (if set there) |
-  | `terraform.tfstate*` | DSN, generated passwords |
+  | `terraform.tfvars` | Database DSN and Gemini API key (if set there) |
+  | `terraform.tfstate*` | DSN, Gemini API key, generated passwords |
   | `client_secret*.json` | OAuth client secret |
   | `deploy.auto.tfvars` | Deployed image tag (not secret) |
-  | `../.env*` | Local configuration, including cloud DSNs |
+  | `../.env*` | Local configuration, including cloud DSNs and the Gemini API key |
 * **Terraform state is local.** For safety and to deploy from more than one machine, consider a [GCS backend](https://developer.hashicorp.com/terraform/language/backend/gcs).
 
 ---

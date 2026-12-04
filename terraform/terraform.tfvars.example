@@ -32,3 +32,12 @@ manage_singlestore = false
 enable_scheduler    = false
 scheduler_cron      = "0 6 * * *"
 scheduler_time_zone = "UTC"
+
+# ------------------------------------------------------------------------------
+# Optional: AI coach (Google Gemini API free tier)
+# ------------------------------------------------------------------------------
+# deploy.sh reads GEMINI_API_KEY from ../.env.cloud or ../.env; or set it here:
+# gemini_api_key         = "..."
+# gemini_model           = "gemini-3.5-flash"
+# gemini_fallback_models = "gemini-flash-latest,gemini-flash-lite-latest"
+# gemini_deep_model      = "gemini-4-hydrogen"   # "" hides Deep review

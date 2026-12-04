@@ -1,0 +1,537 @@
+"""Gemini-powered coaching: game reviews and trend / opening / time-management summaries.
+
+Calls the Gemini REST API (generateContent) with structured JSON output, so the UI renders
+fields rather than free-form markdown. Results are cached in ``ai_analyses`` by a hash of
+the prompt: asking again for the same game, or the same filters over unchanged data, is
+free and instant. A new sync or reclassification changes the prompt and so the cache key.
+
+Configuration (environment):
+  GEMINI_API_KEY          required; without it the AI buttons are hidden.
+  GEMINI_MODEL            default ``gemini-3.5-flash`` (free-tier Flash).
+  GEMINI_FALLBACK_MODELS  comma-separated models tried in order when the main model is
+                          overloaded (429/5xx) or times out; default
+                          ``gemini-flash-latest,gemini-flash-lite-latest``. Empty disables it.
+  GEMINI_THINKING_LEVEL   default ``low`` (faster answers); empty lets the model decide.
+  GEMINI_TIMEOUT_SECONDS  per-model request timeout, default 60.
+  GEMINI_DEEP_MODEL       model for on-request "Deep review", default ``gemini-4-hydrogen``;
+                          empty hides the option. Uses the model's own thinking level.
+  GEMINI_DEEP_TIMEOUT_SECONDS  default 180. If the deep model is busy or times out, the
+                          main model answers once instead (labelled, and not saved as deep).
+
+Chess caveat: language models do not calculate chess reliably, so prompts give the model
+Stockfish's verdicts (evaluations, classifications, win-% drops) and tell it to explain
+those rather than invent variations.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+import requests
+from dotenv import load_dotenv
+
+try:
+    from . import db
+except ImportError:  # flat layout inside the API container
+    import db
+
+load_dotenv()
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+GEMINI_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-flash-latest,gemini-flash-lite-latest").split(",")
+    if m.strip() and m.strip() != GEMINI_MODEL
+]
+GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower()
+GEMINI_TIMEOUT_SECONDS = float(os.getenv("GEMINI_TIMEOUT_SECONDS", "60"))
+GEMINI_DEEP_MODEL = os.getenv("GEMINI_DEEP_MODEL", "gemini-4-hydrogen").strip()
+GEMINI_DEEP_TIMEOUT_SECONDS = float(os.getenv("GEMINI_DEEP_TIMEOUT_SECONDS", "180"))
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+# Bump when prompts or schemas change so cached answers are regenerated.
+PROMPT_VERSION = "3"
+
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+class AIError(Exception):
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def enabled() -> bool:
+    return bool(GEMINI_API_KEY)
+
+
+def status() -> dict:
+    return {
+        "enabled": enabled(),
+        "provider": "Google Gemini",
+        "model": GEMINI_MODEL if enabled() else None,
+        "fallback_models": GEMINI_FALLBACK_MODELS if enabled() else [],
+        "deep_model": (GEMINI_DEEP_MODEL or None) if enabled() else None,
+    }
+
+
+# ------------------------------------------------------------------------------
+# Gemini client
+# ------------------------------------------------------------------------------
+def _call_model(model: str, system: str, prompt: str, schema: dict, thinking: bool = True,
+                timeout: float = GEMINI_TIMEOUT_SECONDS) -> dict:
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": schema,
+            "temperature": 0.4,
+        },
+    }
+    if thinking and GEMINI_THINKING_LEVEL:
+        body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING_LEVEL}
+    resp = requests.post(
+        GEMINI_URL.format(model=model),
+        headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+        json=body,
+        timeout=timeout,
+    )
+    if resp.status_code != 200:
+        try:
+            detail = resp.json().get("error", {}).get("message", "")
+        except ValueError:
+            detail = resp.text[:300]
+        if resp.status_code == 400 and thinking and "thinking" in detail.lower():
+            return _call_model(model, system, prompt, schema, thinking=False, timeout=timeout)  # no levels
+        raise AIError(f"Gemini {model} returned {resp.status_code}: {detail}", resp.status_code)
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        reason = (data.get("promptFeedback") or {}).get("blockReason", "no candidates")
+        raise AIError(f"Gemini {model} returned no answer ({reason})")
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    # Thinking models may return thought parts first; the answer is the last text part.
+    text = next((p["text"] for p in reversed(parts) if p.get("text") and not p.get("thought")), "")
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise AIError(f"Gemini {model} returned malformed JSON") from exc
+
+
+def _friendly(err: AIError) -> AIError:
+    if err.status_code == 429:
+        return AIError(
+            "Gemini's free-tier quota is used up for now. Try again in a minute, or tomorrow if "
+            "the daily limit was reached.",
+            429,
+        )
+    if err.status_code in (500, 502, 503):
+        return AIError(
+            "Gemini is busy right now (free-tier models are often in high demand). Try again in "
+            "a minute.",
+            503,
+        )
+    return err
+
+
+def generate_deep(system: str, prompt: str, schema: dict) -> tuple[dict, str]:
+    """One attempt on the deep model with its own thinking; else one on the main model.
+
+    Bounded to GEMINI_DEEP_TIMEOUT_SECONDS + GEMINI_TIMEOUT_SECONDS so the request stays
+    inside Cloud Run's default 300 s limit.
+    """
+    if not enabled() or not GEMINI_DEEP_MODEL:
+        raise AIError("Deep review is not configured (set GEMINI_DEEP_MODEL)", 503)
+    t0 = time.monotonic()
+    try:
+        return _call_model(GEMINI_DEEP_MODEL, system, prompt, schema, thinking=False,
+                           timeout=GEMINI_DEEP_TIMEOUT_SECONDS), GEMINI_DEEP_MODEL
+    except requests.Timeout:
+        pass
+    except requests.RequestException:
+        pass
+    except AIError as exc:
+        if exc.status_code not in RETRYABLE_STATUS:
+            raise _friendly(exc)
+    # Deep model failed fast (typically "high demand"): the usual chain fits in the budget.
+    if time.monotonic() - t0 < 60:
+        return generate(system, prompt, schema)
+    try:
+        return _call_model(GEMINI_MODEL, system, prompt, schema), GEMINI_MODEL
+    except requests.Timeout:
+        raise AIError(f"Gemini {GEMINI_MODEL} timed out after {GEMINI_TIMEOUT_SECONDS:.0f}s", 504)
+    except requests.RequestException as exc:
+        raise AIError(f"Could not reach Gemini: {exc}", 502)
+    except AIError as exc:
+        raise _friendly(exc)
+
+
+def generate(system: str, prompt: str, schema: dict) -> tuple[dict, str]:
+    """Run the prompt on the main model, falling back once if it is busy or slow."""
+    if not enabled():
+        raise AIError("Gemini is not configured (set GEMINI_API_KEY)", 503)
+    # The main model gets one quick retry: free-tier "high demand" 503s are often brief.
+    attempts = [GEMINI_MODEL, GEMINI_MODEL] + GEMINI_FALLBACK_MODELS
+    last_error: Optional[AIError] = None
+    for i, model in enumerate(attempts):
+        if i == 1:
+            if not last_error or last_error.status_code not in (500, 502, 503):
+                continue
+            time.sleep(2)
+        try:
+            return _call_model(model, system, prompt, schema), model
+        except requests.Timeout:
+            last_error = AIError(f"Gemini {model} timed out after {GEMINI_TIMEOUT_SECONDS:.0f}s", 504)
+        except requests.RequestException as exc:
+            last_error = AIError(f"Could not reach Gemini: {exc}", 502)
+        except AIError as exc:
+            last_error = exc
+            if exc.status_code not in RETRYABLE_STATUS:
+                break
+    assert last_error is not None
+    raise _friendly(last_error)
+
+
+# ------------------------------------------------------------------------------
+# Cache
+# ------------------------------------------------------------------------------
+def ensure_cache_table(conn, backend: db.BackendType) -> None:
+    ts = "DATETIME(6)" if backend == "singlestore" else "TIMESTAMPTZ"
+    text = "LONGTEXT" if backend == "singlestore" else "TEXT"
+    extra = ", SHARD KEY (cache_key)" if backend == "singlestore" else ""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS ai_analyses (
+                cache_key VARCHAR(64) NOT NULL,
+                kind VARCHAR(16) NOT NULL,
+                subject VARCHAR(255),
+                model VARCHAR(64),
+                result {text} NOT NULL,
+                requested_by VARCHAR(255),
+                created_at {ts} NOT NULL,
+                PRIMARY KEY (cache_key){extra}
+            )
+            """
+        )
+    conn.commit()
+
+
+def cache_key(kind: str, prompt: str, deep: bool = False) -> str:
+    model = GEMINI_DEEP_MODEL if deep else GEMINI_MODEL
+    return hashlib.sha256(f"{PROMPT_VERSION}|{kind}|{model}|{prompt}".encode()).hexdigest()
+
+
+def cache_get(conn, key: str) -> Optional[dict]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT model, result, created_at FROM ai_analyses WHERE cache_key = %s", (key,))
+        row = cur.fetchone()
+    if not row:
+        return None
+    if not isinstance(row, dict):
+        row = {"model": row[0], "result": row[1], "created_at": row[2]}
+    return {"model": row["model"], "result": json.loads(row["result"]), "created_at": row["created_at"]}
+
+
+def cache_put(conn, backend: db.BackendType, key: str, kind: str, subject: str, model: str,
+              result: dict, requested_by: Optional[str]) -> datetime:
+    now = db.normalize_dt(datetime.now(timezone.utc), backend=backend)
+    payload = json.dumps(result)
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM ai_analyses WHERE cache_key = %s", (key,))
+        cur.execute(
+            "INSERT INTO ai_analyses (cache_key, kind, subject, model, result, requested_by, created_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (key, kind, subject[:255], model, payload, requested_by, now),
+        )
+    conn.commit()
+    return now
+
+
+def cached_generate(conn, backend: db.BackendType, kind: str, subject: str, system: str,
+                    prompt: str, schema: dict, refresh: bool, requested_by: Optional[str],
+                    postprocess=None, deep: bool = False) -> dict:
+    ensure_cache_table(conn, backend)
+    if deep:
+        kind = f"{kind}-deep"
+    key = cache_key(kind, prompt, deep)
+    if not refresh:
+        hit = cache_get(conn, key)
+        if hit:
+            return {**hit, "cached": True, "deep": deep}
+    t0 = time.monotonic()
+    result, model = (generate_deep if deep else generate)(system, prompt, schema)
+    if postprocess:
+        result = postprocess(result)
+    # A deep request answered by the main model (deep model busy) is not saved as deep,
+    # so the next "Deep review" click tries the deep model again.
+    deep_fallback = deep and model != GEMINI_DEEP_MODEL
+    created = (
+        datetime.now(timezone.utc)
+        if deep_fallback
+        else cache_put(conn, backend, key, kind, subject, model, result, requested_by)
+    )
+    return {
+        "model": model,
+        "result": result,
+        "created_at": created,
+        "cached": False,
+        "deep": deep,
+        "deep_fallback": deep_fallback,
+        "seconds": round(time.monotonic() - t0, 1),
+    }
+
+
+# ------------------------------------------------------------------------------
+# Prompts & schemas
+# ------------------------------------------------------------------------------
+COACH_SYSTEM = (
+    "You are an experienced, encouraging chess coach reviewing a club player's own games. "
+    "All evaluations, move classifications and accuracy figures come from Stockfish and the "
+    "app's analysis; treat them as ground truth. Do not invent concrete variations, piece "
+    "placements or tactics that the data does not show, because you cannot calculate reliably. "
+    "Explain the patterns behind the numbers, refer to moves by number and SAN as given, and "
+    "keep advice practical for a player at this rating. Statistics show correlation, not "
+    "cause: for example, players think longer in harder positions, so more errors on long thinks "
+    "does not by itself mean thinking less would help; say so when it matters. Only trust "
+    "samples of roughly 20+ games or moves. Write in plain British English, no markdown, "
+    "second person ('you')."
+)
+
+_STR = {"type": "STRING"}
+
+GAME_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "summary": {**_STR, "description": "2-4 sentences on how the game went and what decided it."},
+        "turning_points": {
+            "type": "ARRAY",
+            "description": "3-6 moments that changed the evaluation most, in game order.",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "ply": {"type": "INTEGER", "description": "Ply number exactly as given in the move list."},
+                    "move": {**_STR, "description": "Move number and SAN, e.g. '12. Nxc7+' or '18... Qe7'."},
+                    "side": {"type": "STRING", "enum": ["you", "opponent"]},
+                    "comment": {**_STR, "description": "1-2 sentences: what happened and why it mattered."},
+                },
+                "required": ["ply", "move", "side", "comment"],
+            },
+        },
+        "strengths": {"type": "ARRAY", "items": _STR, "description": "1-3 things you did well."},
+        "improvements": {"type": "ARRAY", "items": _STR, "description": "1-3 specific things to work on."},
+        "lesson": {**_STR, "description": "One-sentence takeaway to remember from this game."},
+    },
+    "required": ["summary", "turning_points", "strengths", "improvements", "lesson"],
+}
+
+_POINT = {
+    "type": "OBJECT",
+    "properties": {
+        "title": {**_STR, "description": "Short heading, under 8 words."},
+        "detail": {**_STR, "description": "1-3 sentences citing the specific numbers that support it."},
+    },
+    "required": ["title", "detail"],
+}
+
+INSIGHTS_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "headline": {**_STR, "description": "One-sentence verdict on the most important finding."},
+        "strengths": {"type": "ARRAY", "items": _POINT, "description": "2-4 strengths."},
+        "weaknesses": {"type": "ARRAY", "items": _POINT, "description": "2-4 weaknesses or leaks."},
+        "recommendations": {"type": "ARRAY", "items": _POINT, "description": "3-5 concrete, prioritised actions."},
+    },
+    "required": ["headline", "strengths", "weaknesses", "recommendations"],
+}
+
+FOCUS_BRIEFS = {
+    "overview": (
+        "Give an overall review of this player's results: what wins and loses their games, how "
+        "accuracy, game length, endings, opponent strength and time of day relate to results, and "
+        "where the biggest rating gains are."
+    ),
+    "openings": (
+        "Review this player's opening repertoire: which families score well or badly for each "
+        "colour (only trust samples of roughly 20+ games), recurring opening mistakes, book "
+        "knowledge, and what to keep, fix, study or drop."
+    ),
+    "time": (
+        "Review this player's time management: how they spend the clock by move number and move "
+        "quality, whether thinking longer helps, how errors change with little time left, and "
+        "concrete clock habits to adopt."
+    ),
+}
+
+
+def _num(v: Any) -> Any:
+    if isinstance(v, float):
+        return round(v, 1)
+    if hasattr(v, "__float__") and not isinstance(v, (int, bool)):
+        try:
+            return round(float(v), 1)
+        except (TypeError, ValueError):
+            return str(v)
+    if isinstance(v, datetime):
+        return v.date().isoformat()
+    return v
+
+
+def _compact(obj: Any, list_limit: int = 40) -> Any:
+    """Round numbers, drop nulls and cap list lengths to keep the prompt small."""
+    if isinstance(obj, dict):
+        return {k: _compact(v, list_limit) for k, v in obj.items() if v is not None and v != []}
+    if isinstance(obj, (list, tuple)):
+        return [_compact(v, list_limit) for v in list(obj)[:list_limit]]
+    return _num(obj)
+
+
+def describe_filters(params: dict) -> str:
+    parts = []
+    tc = params.get("time_class") or "all"
+    parts.append(f"time control: {tc}")
+    if params.get("start_date") or params.get("end_date"):
+        parts.append(f"dates {params.get('start_date') or '…'} to {params.get('end_date') or '…'}")
+    else:
+        days = int(params.get("days") or 0)
+        parts.append(f"last {days} days" if days > 0 else "all dates")
+    if (params.get("color") or "all") != "all":
+        parts.append(f"playing {params['color']}")
+    for k, v in params.items():
+        if k in ("time_class", "days", "start_date", "end_date", "color", "accuracy_scale",
+                 "trend_granularity", "trend_games", "pressure_seconds"):
+            continue
+        if v not in (None, "", "all"):
+            parts.append(f"{k.replace('_', ' ')} = {v}")
+    return "; ".join(parts)
+
+
+def build_insights_prompt(focus: str, params: dict, insights: dict, time_data: Optional[dict]) -> str:
+    keep_overview = [
+        "summary", "win_causes", "loss_causes", "win_terminations", "loss_terminations",
+        "draw_terminations", "game_flows", "end_phase_dist", "endgame_entry_dist",
+        "my_acc_dist", "opp_acc_dist", "acc_diff_dist", "move_count_dist", "opp_rating_dist",
+        "by_hour", "move_quality", "opp_move_quality", "trends",
+    ]
+    if focus == "openings":
+        data = {
+            "summary": insights.get("summary"),
+            "opening_families": insights.get("openings"),
+            "opening_mistakes": insights.get("opening_mistakes"),
+            "opening_analytics": insights.get("opening_analytics"),
+        }
+        data = _compact(data, list_limit=30)
+        # Variant lists are long; keep the top few per family.
+        for fam in data.get("opening_families", []):
+            if isinstance(fam.get("variants"), list):
+                fam["variants"] = fam["variants"][:5]
+    elif focus == "time":
+        data = {"summary": insights.get("summary"), "time_management": time_data}
+        data = _compact(data, list_limit=60)
+    else:
+        data = _compact({k: insights.get(k) for k in keep_overview}, list_limit=40)
+        data["top_opening_families"] = _compact(insights.get("openings") or [], list_limit=10)
+        for fam in data["top_opening_families"]:
+            fam.pop("variants", None)
+
+    return (
+        f"{FOCUS_BRIEFS[focus]}\n\n"
+        f"Filters applied: {describe_filters(params)}.\n"
+        "Accuracy figures are percentages (Chess.com CAPS scale unless labelled Lichess). "
+        "Win-% drop is the loss in winning chances caused by a move. Daily games are excluded "
+        "from time data.\n\n"
+        f"DATA (JSON):\n{json.dumps(data, default=str, separators=(',', ':'))}"
+    )
+
+
+def build_game_prompt(game: dict, moves: list[dict]) -> str:
+    you = game.get("player_color") or "white"
+    lines = []
+    for m in moves:
+        ply = int(m["ply"])
+        mover = "you" if m.get("is_player") not in (False, 0) else "opp"
+        ev = m.get("eval_cp")
+        ev_txt = f"{ev / 100:+.2f}" if ev is not None else "?"
+        bits = [f"ply {ply}", move_label(ply, m.get('move_san') or '?'), mover, f"eval {ev_txt}"]
+        if m.get("classification"):
+            bits.append(m["classification"])
+        if m.get("win_pct_drop"):
+            bits.append(f"drop {float(m['win_pct_drop']):.1f}%")
+        if m.get("time_spent_sec") is not None:
+            bits.append(f"think {float(m['time_spent_sec']):.1f}s")
+        if m.get("clock_sec") is not None:
+            bits.append(f"clock {float(m['clock_sec']):.0f}s")
+        lines.append(" | ".join(bits))
+
+    meta = {
+        "you_played": you,
+        "your_rating": game.get("player_rating"),
+        "opponent_rating": game.get("opponent_rating"),
+        "time_class": game.get("time_class"),
+        "time_control_seconds": game.get("time_control"),
+        "result_for_you": game.get("result"),
+        "how_it_ended": game.get("win_termination") if game.get("result") == "win" else game.get("termination"),
+        "opening": f"{game.get('eco_code') or ''} {game.get('opening_name') or ''}".strip(),
+        "your_accuracy": game.get("chesscom_accuracy"),
+        "opponent_accuracy": game.get("opp_chesscom_accuracy"),
+        "app_cause": game.get("win_cause") if game.get("result") == "win" else game.get("loss_cause"),
+        "app_game_flow": game.get("game_flow"),
+    }
+    return (
+        "Review this game for the player ('you').\n"
+        f"GAME: {json.dumps(_compact(meta), default=str)}\n\n"
+        "MOVES (one per ply). 'eval' is Stockfish's evaluation in pawns from YOUR point of view "
+        "after the move (positive = you are better). 'drop' is the win-% the mover gave away. "
+        "'think' is seconds spent on the move and 'clock' the time left afterwards. Opening book "
+        "moves may have no classification.\n"
+        + "\n".join(lines)
+    )
+
+
+def move_label(ply: int, san: str) -> str:
+    num = (ply + 1) // 2
+    return f"{num}. {san}" if ply % 2 == 1 else f"{num}... {san}"
+
+
+def fix_turning_points(result: dict, moves: list[dict]) -> dict:
+    """Replace the model's move labels and sides with the real ones.
+
+    Models miscount move numbers, so each turning point is matched to a stored move: by
+    ply when the SAN agrees, else by the SAN the model wrote (nearest to its ply). Points
+    that match no move are dropped.
+    """
+    by_ply = {int(m["ply"]): m for m in moves if m.get("move_san")}
+    fixed = []
+    for tp in result.get("turning_points") or []:
+        try:
+            ply = int(tp.get("ply"))
+        except (TypeError, ValueError):
+            ply = 0
+        text = str(tp.get("move") or "")
+        sans = [m["move_san"] for m in by_ply.values()]
+        named = next((san for san in sorted(set(sans), key=len, reverse=True)
+                      if re.search(rf"(?<![\w]){re.escape(san)}(?![\w])", text)), None)
+        mv = by_ply.get(ply)
+        if not mv or (named and mv["move_san"] != named):
+            candidates = [m for m in by_ply.values() if named and m["move_san"] == named]
+            mv = min(candidates, key=lambda m: abs(int(m["ply"]) - ply)) if candidates else None
+        if not mv:
+            continue
+        p = int(mv["ply"])
+        fixed.append({
+            **tp,
+            "ply": p,
+            "move": move_label(p, mv["move_san"]),
+            "side": "you" if mv.get("is_player") not in (False, 0) else "opponent",
+        })
+    fixed.sort(key=lambda t: t["ply"])
+    result["turning_points"] = fixed
+    return result

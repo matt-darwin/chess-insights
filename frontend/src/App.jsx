@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import GameModal from "./GameModal";
 import TimeInsights from "./TimeInsights";
+import { AICoach } from "./AICoach";
 import OpeningFamiliesTable from "./OpeningFamiliesTable";
 import useChartHeight from "./useChartHeight";
 
@@ -1049,6 +1050,9 @@ export default function App() {
           </div>
           </div>
         </header>
+
+        {/* Gemini coach: overall review of the games matching the filters (hidden without a key) */}
+        <AICoach focus="overview" filters={Object.fromEntries(buildQueryParams().entries())} />
 
         {/* Current Ratings by Time Control Panel + Interactive Drill-Down */}
         {ratingsSummary?.cards && (
@@ -2609,6 +2613,8 @@ export default function App() {
           />
         </div>
 
+        <AICoach focus="openings" filters={Object.fromEntries(buildQueryParams().entries())} />
+
         {/* Opening Accuracy, Book Moves Before Deviation & Left Book First */}
         {(() => {
           const localOpAnalytics = getChartSlice("opening_analytics").opening_analytics || opening_analytics;
@@ -2925,6 +2931,7 @@ export default function App() {
         </ChartCard>
 
         {/* Time Management: move times, time per move quality, time-pressure blunders */}
+        <AICoach focus="time" filters={Object.fromEntries(buildQueryParams().entries())} />
         <TimeInsights queryString={buildQueryParams().toString()} onOpenGame={setSelectedGameId} />
 
         {/* Row 6: Game Explorer & Drilldown Table */}

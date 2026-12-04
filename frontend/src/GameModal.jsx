@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import {
   ResponsiveContainer,
@@ -19,6 +19,7 @@ import {
   Copy,
   Check,
 } from "lucide-react";
+import { GameAIReview, GeminiButton, useAIStatus } from "./AICoach";
 
 /**
  * Symmetric Chess.com Neo-inspired SVG Piece Set.
@@ -155,6 +156,19 @@ export default function GameModal({
   const [loading, setLoading] = useState(true);
   const [plyIndex, setPlyIndex] = useState(0);
   const [copiedPgn, setCopiedPgn] = useState(false);
+  const [showAI, setShowAI] = useState(false);
+  const aiStatus = useAIStatus();
+  const modalRef = useRef(null);
+  const aiRef = useRef(null);
+
+  useEffect(() => setShowAI(false), [gameId]);
+  useEffect(() => {
+    if (showAI) aiRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [showAI]);
+  const jumpToPly = (ply) => {
+    setPlyIndex(ply);
+    modalRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   useEffect(() => {
     if (!gameId) return;
@@ -396,6 +410,7 @@ export default function GameModal({
       onClick={onClose}
     >
       <div
+        ref={modalRef}
         className="bg-slate-900 border border-slate-700 rounded-2xl max-w-5xl w-full max-h-[92dvh] short:max-h-[100dvh] overflow-y-auto p-4 sm:p-6 short:p-3 shadow-2xl space-y-5 short:space-y-3"
         onClick={(e) => e.stopPropagation()}
       >
@@ -452,7 +467,18 @@ export default function GameModal({
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {aiStatus?.enabled && game.analyzed && (
+                  <GeminiButton
+                    onClick={() =>
+                      showAI
+                        ? aiRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })
+                        : setShowAI(true)
+                    }
+                  >
+                    Review with Gemini
+                  </GeminiButton>
+                )}
                 <button
                   onClick={copyPgn}
                   className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3 py-2 rounded-lg transition cursor-pointer"
@@ -799,6 +825,12 @@ export default function GameModal({
                 </div>
               </div>
             </div>
+
+            {showAI && (
+              <div ref={aiRef} className="scroll-mt-2">
+                <GameAIReview gameId={gameId} onJumpToPly={jumpToPly} />
+              </div>
+            )}
           </>
         )}
       </div>

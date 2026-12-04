@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import hmac
+import inspect
 import math
 import os
 import re
@@ -16,9 +17,10 @@ from fastapi.middleware.gzip import GZipMiddleware
 from dotenv import load_dotenv
 
 try:
-    from . import auth, brilliance, db, jobs
+    from . import ai, auth, brilliance, db, jobs
     from .brilliance import compute_pgn_sacrifice_plies, is_brilliant_sacrifice_move
 except ImportError:
+    import ai
     import auth
     import brilliance
     import db
@@ -431,11 +433,11 @@ def _can_admin(request: Request, token: Optional[str]) -> bool:
     return True
 
 
-def _require_admin(request: Request, token: Optional[str]) -> None:
+def _require_admin(request: Request, token: Optional[str], action: str = "start or cancel runs") -> None:
     if _can_admin(request, token):
         return
     if auth.iap_enabled():
-        raise HTTPException(status_code=403, detail="Only admins can start or cancel runs")
+        raise HTTPException(status_code=403, detail=f"Only admins can {action}")
     raise HTTPException(status_code=401, detail="Admin token required")
 
 
@@ -2727,6 +2729,128 @@ def get_game_detail(game_id: str):
                 mv["classification"] = "best"
 
     return {"game": game, "moves": moves}
+
+
+# ------------------------------------------------------------------------------
+# AI coach (Google Gemini): game reviews and dashboard summaries. See backend/ai.py.
+# ------------------------------------------------------------------------------
+class AIInsightsRequest(BaseModel):
+    focus: str = "overview"
+    filters: dict = {}
+    refresh: bool = False
+    deep: bool = False
+
+
+def _call_endpoint(fn, supplied: dict, **fixed):
+    """Call a FastAPI endpoint function directly: unspecified params take their Query
+    defaults, and only the endpoint's own parameter names are accepted from `supplied`."""
+    kwargs = {}
+    for name, param in inspect.signature(fn).parameters.items():
+        if name in fixed:
+            kwargs[name] = fixed[name]
+            continue
+        default = param.default
+        if hasattr(default, "default"):  # fastapi.params.Query / Depends
+            default = default.default
+        value = supplied.get(name, default)
+        if value is not None and isinstance(default, int) and not isinstance(default, bool):
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                value = default
+        elif name in ("mistake_move_num",) and value not in (None, ""):
+            value = int(value)
+        kwargs[name] = value
+    return fn(**kwargs)
+
+
+def _ai_response(out: dict) -> dict:
+    created = out.get("created_at")
+    return {
+        "result": out["result"],
+        "model": out.get("model"),
+        "cached": out.get("cached", False),
+        "created_at": created.isoformat() if hasattr(created, "isoformat") else created,
+        "seconds": out.get("seconds"),
+        "deep": out.get("deep", False),
+        "deep_fallback": out.get("deep_fallback", False),
+    }
+
+
+def _raise_ai(exc: "ai.AIError"):
+    raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+# The AI coach is admin-only: it spends the project's shared free-tier quota. Others get
+# enabled=false, so the buttons are hidden for them.
+@app.get("/api/ai/status")
+def ai_status(request: Request, x_admin_token: Optional[str] = Header(None)):
+    st = ai.status()
+    if not _can_admin(request, x_admin_token):
+        return {**st, "enabled": False, "model": None, "fallback_models": [], "deep_model": None,
+                "reason": "admins only"}
+    return st
+
+
+@app.post("/api/ai/games/{game_id}")
+def ai_review_game(
+    game_id: str,
+    request: Request,
+    refresh: bool = Query(False),
+    deep: bool = Query(False),
+    x_admin_token: Optional[str] = Header(None),
+):
+    _require_admin(request, x_admin_token, "use the AI coach")
+    if not ai.enabled():
+        raise HTTPException(status_code=503, detail="Gemini is not configured (set GEMINI_API_KEY)")
+    detail = get_game_detail(game_id)
+    game, moves = detail["game"], detail["moves"]
+    if not game.get("analyzed") or not moves:
+        raise HTTPException(status_code=409, detail="This game hasn't been analysed by Stockfish yet")
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        with conn.cursor() as cur:
+            db.execute(cur, "SELECT ply, clock_sec FROM moves WHERE game_id = %s", (game_id,))
+            clocks = {int(r["ply"]): r["clock_sec"] for r in cur.fetchall()}
+        for mv in moves:
+            mv["clock_sec"] = clocks.get(int(mv["ply"]))
+        prompt = ai.build_game_prompt(game, moves)
+        try:
+            out = ai.cached_generate(
+                conn, DB_BACKEND, "game", game_id, ai.COACH_SYSTEM, prompt, ai.GAME_SCHEMA,
+                refresh, request.state.user_email,
+                postprocess=lambda r: ai.fix_turning_points(r, moves),
+                deep=deep,
+            )
+        except ai.AIError as exc:
+            _raise_ai(exc)
+    return _ai_response(out)
+
+
+@app.post("/api/ai/insights")
+def ai_insights(req: AIInsightsRequest, request: Request, x_admin_token: Optional[str] = Header(None)):
+    _require_admin(request, x_admin_token, "use the AI coach")
+    if not ai.enabled():
+        raise HTTPException(status_code=503, detail="Gemini is not configured (set GEMINI_API_KEY)")
+    if req.focus not in ai.FOCUS_BRIEFS:
+        raise HTTPException(status_code=400, detail=f"Unknown focus '{req.focus}'")
+    params = {k: v for k, v in (req.filters or {}).items() if isinstance(v, (str, int, float, bool)) or v is None}
+    insights = _call_endpoint(get_insights, params, trend_granularity="auto", trend_games=100)
+    time_data = None
+    if req.focus == "time":
+        scope = _call_endpoint(time_filter_scope, params)
+        time_data = _call_endpoint(get_time_insights, params, scope=scope)
+    prompt = ai.build_insights_prompt(req.focus, params, insights, time_data)
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        try:
+            out = ai.cached_generate(
+                conn, DB_BACKEND, req.focus, ai.describe_filters(params), ai.COACH_SYSTEM, prompt,
+                ai.INSIGHTS_SCHEMA, req.refresh, request.state.user_email, deep=req.deep,
+            )
+        except ai.AIError as exc:
+            _raise_ai(exc)
+    resp = _ai_response(out)
+    resp["filters_described"] = ai.describe_filters(params)
+    return resp
 
 
 # ------------------------------------------------------------------------------
