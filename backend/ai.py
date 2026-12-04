@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -60,6 +61,9 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:ge
 PROMPT_VERSION = "3"
 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+log = logging.getLogger("chess_insights.ai")
 
 
 class AIError(Exception):
@@ -118,8 +122,11 @@ def _call_model(model: str, system: str, prompt: str, schema: dict, thinking: bo
         reason = (data.get("promptFeedback") or {}).get("blockReason", "no candidates")
         raise AIError(f"Gemini {model} returned no answer ({reason})")
     parts = (candidates[0].get("content") or {}).get("parts") or []
-    # Thinking models may return thought parts first; the answer is the last text part.
-    text = next((p["text"] for p in reversed(parts) if p.get("text") and not p.get("thought")), "")
+    # The answer can be split across several text parts (Gemini 4 models do this); thought
+    # summaries, if any, are flagged and skipped.
+    text = "".join(p["text"] for p in parts if p.get("text") and not p.get("thought")).strip()
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("json").strip()
     try:
         return json.loads(text)
     except ValueError as exc:
@@ -142,43 +149,28 @@ def _friendly(err: AIError) -> AIError:
     return err
 
 
-def generate_deep(system: str, prompt: str, schema: dict) -> tuple[dict, str]:
-    """One attempt on the deep model with its own thinking; else one on the main model.
+# Cloud Run's default request timeout is 300 s; stay inside it.
+REQUEST_BUDGET_SECONDS = float(os.getenv("GEMINI_REQUEST_BUDGET_SECONDS", "270"))
 
-    Bounded to GEMINI_DEEP_TIMEOUT_SECONDS + GEMINI_TIMEOUT_SECONDS so the request stays
-    inside Cloud Run's default 300 s limit.
-    """
-    if not enabled() or not GEMINI_DEEP_MODEL:
-        raise AIError("Deep review is not configured (set GEMINI_DEEP_MODEL)", 503)
-    t0 = time.monotonic()
+
+def _attempt(model: str, system: str, prompt: str, schema: dict, timeout: float,
+             thinking: bool = True) -> dict:
     try:
-        return _call_model(GEMINI_DEEP_MODEL, system, prompt, schema, thinking=False,
-                           timeout=GEMINI_DEEP_TIMEOUT_SECONDS), GEMINI_DEEP_MODEL
+        return _call_model(model, system, prompt, schema, thinking=thinking, timeout=timeout)
     except requests.Timeout:
-        pass
-    except requests.RequestException:
-        pass
-    except AIError as exc:
-        if exc.status_code not in RETRYABLE_STATUS:
-            raise _friendly(exc)
-    # Deep model failed fast (typically "high demand"): the usual chain fits in the budget.
-    if time.monotonic() - t0 < 60:
-        return generate(system, prompt, schema)
-    try:
-        return _call_model(GEMINI_MODEL, system, prompt, schema), GEMINI_MODEL
-    except requests.Timeout:
-        raise AIError(f"Gemini {GEMINI_MODEL} timed out after {GEMINI_TIMEOUT_SECONDS:.0f}s", 504)
+        raise AIError(f"Gemini {model} didn't answer within {timeout:.0f}s", 504)
     except requests.RequestException as exc:
         raise AIError(f"Could not reach Gemini: {exc}", 502)
-    except AIError as exc:
-        raise _friendly(exc)
 
 
-def generate(system: str, prompt: str, schema: dict) -> tuple[dict, str]:
-    """Run the prompt on the main model, falling back once if it is busy or slow."""
+def generate(system: str, prompt: str, schema: dict, per_attempt: Optional[float] = None,
+             deadline: Optional[float] = None) -> tuple[dict, str]:
+    """Run the prompt on the main model (one quick retry on "high demand"), then on each
+    fallback model, until one answers or the deadline (monotonic time) passes."""
     if not enabled():
         raise AIError("Gemini is not configured (set GEMINI_API_KEY)", 503)
-    # The main model gets one quick retry: free-tier "high demand" 503s are often brief.
+    per_attempt = per_attempt or GEMINI_TIMEOUT_SECONDS
+    deadline = deadline or time.monotonic() + REQUEST_BUDGET_SECONDS
     attempts = [GEMINI_MODEL, GEMINI_MODEL] + GEMINI_FALLBACK_MODELS
     last_error: Optional[AIError] = None
     for i, model in enumerate(attempts):
@@ -186,18 +178,43 @@ def generate(system: str, prompt: str, schema: dict) -> tuple[dict, str]:
             if not last_error or last_error.status_code not in (500, 502, 503):
                 continue
             time.sleep(2)
+        remaining = deadline - time.monotonic()
+        if remaining < 10:
+            break
         try:
-            return _call_model(model, system, prompt, schema), model
-        except requests.Timeout:
-            last_error = AIError(f"Gemini {model} timed out after {GEMINI_TIMEOUT_SECONDS:.0f}s", 504)
-        except requests.RequestException as exc:
-            last_error = AIError(f"Could not reach Gemini: {exc}", 502)
+            return _attempt(model, system, prompt, schema, min(per_attempt, remaining)), model
         except AIError as exc:
             last_error = exc
+            log.warning("Gemini %s failed (HTTP %s); %s", model, exc.status_code,
+                        "trying next model" if exc.status_code in RETRYABLE_STATUS else "giving up")
             if exc.status_code not in RETRYABLE_STATUS:
                 break
-    assert last_error is not None
-    raise _friendly(last_error)
+    raise _friendly(last_error or AIError("Gemini didn't answer in time", 504))
+
+
+def generate_deep(system: str, prompt: str, schema: dict, per_attempt: Optional[float] = None
+                  ) -> tuple[dict, str, Optional[str]]:
+    """One attempt on the deep model with its own thinking, then the usual chain with
+    whatever time is left. Returns (result, model, fallback_reason)."""
+    if not enabled() or not GEMINI_DEEP_MODEL:
+        raise AIError("Deep review is not configured (set GEMINI_DEEP_MODEL)", 503)
+    deadline = time.monotonic() + REQUEST_BUDGET_SECONDS
+    deep_timeout = min(GEMINI_DEEP_TIMEOUT_SECONDS, REQUEST_BUDGET_SECONDS - 60)
+    try:
+        return _attempt(GEMINI_DEEP_MODEL, system, prompt, schema, deep_timeout,
+                        thinking=False), GEMINI_DEEP_MODEL, None
+    except AIError as exc:
+        if exc.status_code not in RETRYABLE_STATUS:
+            raise _friendly(exc)
+        reason = (
+            "was busy (high demand)" if exc.status_code in (500, 503)
+            else "hit the free-tier limit" if exc.status_code == 429
+            else f"didn't answer within {deep_timeout:.0f}s" if exc.status_code == 504
+            else "couldn't be reached"
+        )
+    log.warning("Deep model %s %s; falling back", GEMINI_DEEP_MODEL, reason)
+    result, model = generate(system, prompt, schema, per_attempt=per_attempt, deadline=deadline)
+    return result, model, reason
 
 
 # ------------------------------------------------------------------------------
@@ -258,7 +275,7 @@ def cache_put(conn, backend: db.BackendType, key: str, kind: str, subject: str, 
 
 def cached_generate(conn, backend: db.BackendType, kind: str, subject: str, system: str,
                     prompt: str, schema: dict, refresh: bool, requested_by: Optional[str],
-                    postprocess=None, deep: bool = False) -> dict:
+                    postprocess=None, deep: bool = False, per_attempt: Optional[float] = None) -> dict:
     ensure_cache_table(conn, backend)
     if deep:
         kind = f"{kind}-deep"
@@ -268,7 +285,11 @@ def cached_generate(conn, backend: db.BackendType, kind: str, subject: str, syst
         if hit:
             return {**hit, "cached": True, "deep": deep}
     t0 = time.monotonic()
-    result, model = (generate_deep if deep else generate)(system, prompt, schema)
+    reason = None
+    if deep:
+        result, model, reason = generate_deep(system, prompt, schema, per_attempt=per_attempt)
+    else:
+        result, model = generate(system, prompt, schema, per_attempt=per_attempt)
     if postprocess:
         result = postprocess(result)
     # A deep request answered by the main model (deep model busy) is not saved as deep,
@@ -286,6 +307,7 @@ def cached_generate(conn, backend: db.BackendType, kind: str, subject: str, syst
         "cached": False,
         "deep": deep,
         "deep_fallback": deep_fallback,
+        "deep_fallback_reason": reason if deep_fallback else None,
         "seconds": round(time.monotonic() - t0, 1),
     }
 
@@ -452,7 +474,8 @@ def build_insights_prompt(focus: str, params: dict, insights: dict, time_data: O
     )
 
 
-def build_game_prompt(game: dict, moves: list[dict]) -> str:
+def _game_block(game: dict, moves: list[dict]) -> str:
+    """Game metadata plus one line per ply (Stockfish eval, class, drop, clock)."""
     you = game.get("player_color") or "white"
     lines = []
     for m in moves:
@@ -485,15 +508,79 @@ def build_game_prompt(game: dict, moves: list[dict]) -> str:
         "app_cause": game.get("win_cause") if game.get("result") == "win" else game.get("loss_cause"),
         "app_game_flow": game.get("game_flow"),
     }
+    return f"GAME: {json.dumps(_compact(meta), default=str)}\nMOVES:\n" + "\n".join(lines)
+
+
+MOVES_LEGEND = (
+    "Each MOVES line is one ply. 'eval' is Stockfish's evaluation in pawns from YOUR point of "
+    "view after the move (positive = you are better). 'drop' is the win-% the mover gave away. "
+    "'think' is seconds spent on the move and 'clock' the time left afterwards. Opening book "
+    "moves may have no classification."
+)
+
+
+def build_game_prompt(game: dict, moves: list[dict]) -> str:
+    return f"Review this game for the player ('you').\n{MOVES_LEGEND}\n\n{_game_block(game, moves)}"
+
+
+def build_batch_prompt(items: list[tuple[dict, list[dict]]]) -> str:
+    blocks = [
+        f"=== Game {i} (game_id {game['game_id']}) ===\n{_game_block(game, moves)}"
+        for i, (game, moves) in enumerate(items, 1)
+    ]
     return (
-        "Review this game for the player ('you').\n"
-        f"GAME: {json.dumps(_compact(meta), default=str)}\n\n"
-        "MOVES (one per ply). 'eval' is Stockfish's evaluation in pawns from YOUR point of view "
-        "after the move (positive = you are better). 'drop' is the win-% the mover gave away. "
-        "'think' is seconds spent on the move and 'clock' the time left afterwards. Opening book "
-        "moves may have no classification.\n"
-        + "\n".join(lines)
+        f"Review these {len(items)} games by the same player ('you') together. First give an "
+        "overall review: what these games have in common, recurring strengths and mistakes, and "
+        "what to work on. In all text refer to games as 'Game 1', 'Game 2' and so on, never by "
+        "game_id. Then review each game briefly, echoing its game_id exactly in the game_id "
+        "field. Keep each game review short (2-4 turning points) so every game is covered.\n"
+        f"{MOVES_LEGEND}\n\n" + "\n\n".join(blocks)
     )
+
+
+_GAME_REVIEW_PROPS = GAME_SCHEMA["properties"]
+
+BATCH_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "overall": {
+            "type": "OBJECT",
+            "properties": {
+                "summary": {**_STR, "description": "3-5 sentences on how these games went overall."},
+                "patterns": {"type": "ARRAY", "items": _POINT, "description": "2-4 recurring themes across the games, citing which games (as 'Game N')."},
+                "recommendations": {"type": "ARRAY", "items": _POINT, "description": "2-4 prioritised things to work on."},
+            },
+            "required": ["summary", "patterns", "recommendations"],
+        },
+        "games": {
+            "type": "ARRAY",
+            "description": "One review per game, in the order given.",
+            "items": {
+                "type": "OBJECT",
+                "properties": {"game_id": {**_STR, "description": "The game_id exactly as given."}, **_GAME_REVIEW_PROPS},
+                "required": ["game_id", "summary", "turning_points", "strengths", "improvements", "lesson"],
+            },
+        },
+    },
+    "required": ["overall", "games"],
+}
+
+
+def fix_batch(result: dict, items: list[tuple[dict, list[dict]]]) -> dict:
+    """Match game reviews to the requested games (in request order) and correct each
+    review's turning points from that game's moves."""
+    by_id = {str(g.get("game_id", "")).strip(): g for g in result.get("games") or []}
+    games = []
+    for game, moves in items:
+        gid = str(game["game_id"])
+        review = by_id.get(gid)
+        if review is None:
+            games.append({"game_id": gid, "missing": True})
+            continue
+        review = fix_turning_points({**review, "game_id": gid}, moves)
+        games.append(review)
+    result["games"] = games
+    return result
 
 
 def move_label(ply: int, san: str) -> str:

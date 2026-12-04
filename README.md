@@ -327,7 +327,7 @@ The clock charts need per-move clock times. Newly analyzed games have them, and 
 * the opening, move count and book moves, and who left book first;
 * Chess.com and Lichess accuracies.
 
-Filter it by result or opening, and click a row to replay the game.
+Filter it by result or opening, and click a row to replay the game. When the AI coach is on, admins also get a tick box on each row to review up to 10 games together (see [AI Coach](#ai-coach-google-gemini)).
 
 ### Move Classifications
 | Class | Meaning |
@@ -342,9 +342,12 @@ Filter it by result or opening, and click a row to replay the game.
 The dashboard works on phones in both orientations. Below desktop width the secondary filters fold behind a **Filters** button. In landscape, charts are sized to fit the screen and paired two-up, and the game replay shows the board beside the analysis.
 
 ### AI Coach (Google Gemini)
-With a `GEMINI_API_KEY` set, **Review with Gemini** buttons appear in three places for admins (`admin_emails` on Google Cloud; anyone locally, or whoever has the `ADMIN_TOKEN` if one is set). Other viewers don't see them, so they can't use up the shared free-tier quota. Gemini works from the Stockfish evaluations and statistics, so it explains why things happened rather than calculating lines itself (language models can't calculate chess reliably):
+With a `GEMINI_API_KEY` set, **Review with Gemini** buttons appear for admins (`admin_emails` on Google Cloud; anyone locally, or whoever has the `ADMIN_TOKEN` if one is set). Other viewers don't see them, so they can't use up the shared free-tier quota. Gemini works from the Stockfish evaluations and statistics, so it explains why things happened rather than calculating lines itself (language models can't calculate chess reliably):
 * **Game replay:** a review of the game with a summary, the turning points (click one to jump the board to that move), what went well, what to work on, and a one-line lesson.
+* **Games Explorer:** tick up to 10 games and click **Review selected with Gemini** to review them in one request. The result opens with an overall review (what the games have in common, recurring patterns and what to work on, citing games as Game 1, Game 2…), then a pager to step through each game's own review. Clicking a turning point opens that game's replay at the move. Each game's review is also saved, so opening the game on its own shows it straight away.
 * **Dashboard:** under the filter bar (overall review), above the opening analytics (openings review) and above Time Management (clock review). Each covers the games matching the current filters, with a headline, strengths, weaknesses and next steps that quote the underlying numbers.
+
+![Gemini review of several games](docs/screenshots/ai-batch-review.png)
 
 **Deep review** asks a larger model (Gemini 4 Hydrogen by default) for a more thorough answer. It is slower and often busy on the free tier, so it is only used when you click it. If it doesn't answer within 3 minutes, Gemini 3.5 Flash answers instead and the review says so.
 
