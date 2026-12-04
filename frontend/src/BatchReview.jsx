@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Sparkles, ChevronLeft, ChevronRight, X, Layers, Target, Brain, AlertTriangle } from "lucide-react";
 import GameModal from "./GameModal";
 import {
@@ -66,7 +66,7 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
   const deepModel = status?.deep_model;
   const [state, setState] = useState({ loading: true, data: null, error: null, deep: false });
   const [page, setPage] = useState(0);
-  const [openGame, setOpenGame] = useState(null); // { gameId, ply }
+  const [openGame, setOpenGame] = useState(null); // { gameId, ply, review }
 
   const run = (refresh = false, deep = false) => {
     setState((s) => ({ ...s, loading: true, error: null, deep }));
@@ -86,6 +86,23 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
   const metaById = Object.fromEntries((data?.games_meta || []).map((m) => [m.game_id, m]));
   const current = games[page];
   const n = games.length;
+
+  // The current game's review in the single-game response shape, so the replay can show it.
+  const currentReview = useMemo(() => {
+    if (!current || current.missing) return null;
+    const { game_id, ...result } = current; // eslint-disable-line no-unused-vars
+    return {
+      result,
+      model: data.model,
+      deep: data.deep,
+      deep_fallback: data.deep_fallback,
+      deep_fallback_reason: data.deep_fallback_reason,
+      created_at: data.created_at,
+      cached: true,
+      batch_size: games.length,
+    };
+  }, [current, data, games.length]);
+  const open = (ply = null) => setOpenGame({ gameId: current.game_id, ply, review: currentReview });
 
   // Keyboard: Escape closes, arrows page (unless the game replay is open on top).
   useEffect(() => {
@@ -197,7 +214,7 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <GameHeader meta={metaById[current.game_id]} index={page} />
                         <button
-                          onClick={() => setOpenGame({ gameId: current.game_id, ply: null })}
+                          onClick={() => open()}
                           className="text-xs text-sky-300 hover:text-sky-100 cursor-pointer"
                         >
                           Open replay →
@@ -209,7 +226,7 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
                           it on its own.
                         </p>
                       ) : (
-                        <ReviewBody r={current} onJumpToPly={(ply) => setOpenGame({ gameId: current.game_id, ply })} />
+                        <ReviewBody r={current} onJumpToPly={(ply) => open(ply)} />
                       )}
                     </div>
                   )}
@@ -251,6 +268,7 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
         <GameModal
           gameId={openGame.gameId}
           initialPly={openGame.ply}
+          aiReview={openGame.review}
           onClose={() => setOpenGame(null)}
         />
       )}

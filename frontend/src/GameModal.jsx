@@ -152,19 +152,23 @@ export default function GameModal({
   highlightMoveNum = null,
   highlightMoveSan = "",
   initialPly = null,
+  aiReview = null, // a review already in hand (from a batch review): show it straight away
 }) {
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(true);
   const [plyIndex, setPlyIndex] = useState(0);
   const [copiedPgn, setCopiedPgn] = useState(false);
-  const [showAI, setShowAI] = useState(false);
+  const [showAI, setShowAI] = useState(Boolean(aiReview));
+  const scrollToAI = useRef(false);
   const aiStatus = useAIStatus();
   const modalRef = useRef(null);
   const aiRef = useRef(null);
 
-  useEffect(() => setShowAI(false), [gameId]);
+  useEffect(() => setShowAI(Boolean(aiReview)), [gameId, aiReview]);
+  // Scroll to the review only when the button opened it, not when it arrived with the game.
   useEffect(() => {
-    if (showAI) aiRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (showAI && scrollToAI.current) aiRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    scrollToAI.current = false;
   }, [showAI]);
   const jumpToPly = (ply) => {
     setPlyIndex(ply);
@@ -474,7 +478,7 @@ export default function GameModal({
                     onClick={() =>
                       showAI
                         ? aiRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })
-                        : setShowAI(true)
+                        : ((scrollToAI.current = true), setShowAI(true))
                     }
                   >
                     Review with Gemini
@@ -829,7 +833,7 @@ export default function GameModal({
 
             {showAI && (
               <div ref={aiRef} className="scroll-mt-2">
-                <GameAIReview gameId={gameId} onJumpToPly={jumpToPly} />
+                <GameAIReview gameId={gameId} onJumpToPly={jumpToPly} initial={aiReview} />
               </div>
             )}
           </>
