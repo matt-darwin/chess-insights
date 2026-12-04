@@ -4,6 +4,8 @@ A full-stack analytics dashboard and engine-backed game review platform for your
 
 Run it locally with Docker (on **PostgreSQL** or **SingleStore**), or deploy it privately to **Google Cloud**, where it typically costs nothing on free tiers.
 
+![Chess Insights dashboard: filters and current ratings by time control](docs/screenshots/overview.png)
+
 ---
 
 ## Table of Contents
@@ -16,6 +18,7 @@ Run it locally with Docker (on **PostgreSQL** or **SingleStore**), or deploy it 
    - [Option 4: Google Cloud deployment](#option-4-google-cloud-deployment)
 4. [Loading & Analyzing Games](#loading--analyzing-games)
 5. [Using the Dashboard](#using-the-dashboard)
+   - [Dashboard Tour](#dashboard-tour)
 6. [Configuration Reference](#configuration-reference)
 7. [Privacy](#privacy)
 8. [Architecture & Repository Layout](#architecture--repository-layout)
@@ -208,27 +211,123 @@ All charts and tables respond dynamically to the top filter bar—and **clicking
 * **Time Control:** Filter by `bullet`, `blitz`, `rapid`, `daily`, or specific time control strings (e.g., `180`, `600`).
 * **Color & Result:** Filter by `white`/`black` and `win`/`loss`/`draw`.
 * **Opening Family & Sub-Variation:** Select from the dropdown or click any row in **Top Opening Families** (and expand **Variants** to isolate an exact ECO variation).
-* **Outcome, Cause & Game Flow:** Click bars in *Why I Won*, *Why I Lost*, *Win Outcomes*, or *Game Dynamics & Lead Trajectory* (e.g., `Smooth Win`, `Comeback Win`, `Thrown Lead`, `One-Move Blunder`, `Time Scramble`).
+* **Outcome, Cause & Game Flow:** Click bars in *Why I Won*, *Why I Lost*, *Win / Loss / Draw Outcomes*, or *Game Dynamics & Lead Trajectory* (e.g., `Smooth Win`, `Comeback Win`, `Thrown Lead`, `One-Move Blunder`, `Time Scramble`).
 * **Accuracy & Move-Count Buckets:** Click any 10% accuracy bucket or move-length bucket to inspect those exact games.
 
-### Analytics Modules
-* **Rating & Performance KPIs:** Current/peak rating, overall W/D/L record, average accuracy (Me vs. Opp), and accuracy differential.
-* **Win/Loss Cause & Trajectory Breakdown:** Distinguishes checkmates, resignations, timeouts, abandonments, blunders, tactical collapses, and endgame conversions.
-* **Accuracy Distributions & Differential Curve:** Win rate across 10% accuracy bands and `My Acc − Opp Acc` differential buckets.
-* **Time of Day & Game Length:** Performance by UTC hour and game move count.
-* **Opening Repertoire & Mistake Explorer:** every opening family (per colour) with win, draw and loss %, colour-coded win % (green above 50%, amber 45–50%, red below 45%), Chess.com vs. Lichess accuracies for both sides, sortable by any column, a minimum-games filter (default 10, remembered per browser) so tiny samples don't dominate win % sorts, and variant drill-down; book-exit tracking (`Left Book First`); and recurring opening mistakes/blunders grouped by family and variant.
-* **Games Explorer:** Paginated, filterable game log with move counts, book depth, dual-scale accuracies, and one-click replay.
+### Dashboard Tour
+The screenshots below show the author's own blitz games, which are public on Chess.com. Every chart follows the filter bar, and most have an **All / White / Black** toggle that splits just that chart by colour. Charts marked *click to filter* apply their bar or row as a dashboard-wide filter; click it again to clear it.
 
-### Time Management
-A section below the openings analysis shows how you use your clock. It follows the dashboard's filters, and daily games are excluded:
-* **Summary:** average move time, average thinking time on blunders vs good moves, the share of moves played with little time **left on the game clock**, and blunders made then. The time-pressure threshold is under 20 s left on the clock by default; choose 10, 20, 30 or 60 s.
-* **Average Time per Move:** your time per move number against your opponents'.
-* **Thinking Time by Move Quality:** average seconds spent on brilliant, great, best, good, inaccuracy, miss, mistake and blunder moves.
-* **Blunders vs Clock Left:** blunder rate (and mistakes + misses + blunders) by time remaining before the move. Buckets under the time-pressure threshold are highlighted, and opponents are shown for comparison.
-* **Blunders vs Thinking Time:** how often a move is a blunder for each amount of thinking time.
-* **Your Blunders by Thinking Time:** every blunder, grouped into thinking-time buckets with counts (under 2 s up to 60 s+), sortable by most recent, longest think or biggest swing, with an optional "only with under N s left on the clock" filter. Click a row to replay the game.
+#### Ratings and the time-control drill-down
+The top of the page shows your current rating, peak, record and best streaks for each time control. **Details** on a card opens the drill-down for that time control; **Filter** scopes the whole dashboard to it.
 
-The clock charts need per-move clock times: newly analyzed games have them, and **Data → Reclassify moves** adds them for existing games.
+![Blitz period drill-down: net rating change, streaks and rating history](docs/screenshots/rating-drilldown.png)
+
+The drill-down shows the rating change, longest win and loss streaks, current streak, and win rate and accuracy for the selected dates. Its chart plots either the daily closing rating or the last 50, 100, 200 or 500 games.
+
+The charts below the drill-down are all scoped to that one time control, so ratings and trends compare like with like.
+
+| | |
+| :---: | :---: |
+| ![Accuracy and closing rating over time](docs/screenshots/accuracy-trend.png) | ![Move quality by game phase](docs/screenshots/move-quality-phase.png) |
+| **Accuracy & Closing Rating:** your accuracy, your opponents' accuracy and your rating, either by period (day, week or month, chosen from the date range) or game by game for the last 50, 100, 200 or 500 games (the game-by-game view ignores the date range). Click a game to replay it. | **Move Quality by Game Phase:** the share of your moves (or your opponents') in each class, from brilliant to blunder, in the opening, middlegame and endgame. |
+
+![Brilliant sacrifices list](docs/screenshots/brilliant-sacrifices.png)
+
+**Brilliant Sacrifices:** every `!!` move you played, with the phase, opening, opponent and result. Click a row to replay the game at that move.
+
+#### Why games were won, lost or drawn
+
+| | |
+| :---: | :---: |
+| ![Why I Won](docs/screenshots/why-won.png) | ![Why I Lost](docs/screenshots/why-lost.png) |
+| **Why I Won** *(click to filter)*: what Stockfish says decided each win: the opponent blundered, made a mistake, was outplayed by clean play, or flagged. | **Why I Lost** *(click to filter)*: whether a loss came from your blunder, a mistake, being outplayed with only inaccuracies, or running out of time in a clean game. |
+
+![Win, loss and draw outcomes](docs/screenshots/outcomes.png)
+
+**Win / Loss / Draw Outcomes** *(click to filter)*: how games ended. Wins and losses end by checkmate, resignation, timeout or abandonment. Draws end by repetition, agreement, stalemate, insufficient material, timeout against insufficient material or the 50-move rule. A loss or draw method can also be picked from **Loss/Draw Method** in the filter bar.
+
+![Game dynamics and lead trajectory](docs/screenshots/game-dynamics.png)
+
+**Game Dynamics & Lead Trajectory** *(click to filter)*: classifies each game by how the evaluation moved: took the lead and never let go, came back from behind, threw a winning position, fell behind early and never recovered, a seesaw, or balanced throughout. Each card shows its win/draw/loss split.
+
+#### Accuracy
+
+| | |
+| :---: | :---: |
+| ![Games and win rate by my accuracy](docs/screenshots/my-accuracy.png) | ![Games and win rate by opponent accuracy](docs/screenshots/opp-accuracy.png) |
+| **Games & Win Rate by My Accuracy** *(click to filter)*: how many games fall in each 10% accuracy band, and your win rate in each. | **Games & Win Rate by Opponent Accuracy** *(click to filter)*: the same, by your opponent's accuracy. |
+| ![Win rate by accuracy differential](docs/screenshots/accuracy-differential.png) | ![Performance by time of day](docs/screenshots/time-of-day.png) |
+| **Win Rate by Accuracy Differential:** win rate by how much more (or less) accurately you played than your opponent. | **Performance by Time of Day:** games played, win rate and accuracy for each UTC hour. |
+
+#### Game length, endings and opponents
+
+| | |
+| :---: | :---: |
+| ![Win and loss percentage by game length](docs/screenshots/game-length.png) | ![Win/draw/loss by move count](docs/screenshots/move-count-wdl.png) |
+| **Win % & Loss % by Game Length** *(click to filter)*: games, win rate and loss rate by number of moves. | **Win / Draw / Loss by Move Count** *(click to filter)*: the same buckets as stacked results. |
+| ![Phase where the game ended](docs/screenshots/end-phase.png) | ![Endgame conversion](docs/screenshots/endgame-conversion.png) |
+| **Phase Where Game Ended** *(click to filter)*: results for games that finished in the opening, middlegame or endgame, with your average accuracy in each. | **Endgame Conversion** *(click to filter)*: results by the evaluation when the endgame began: winning (+1 or better), level, or behind (−1 or worse). Shows how well you convert advantages and save bad endgames. |
+| ![Win and loss percentage by opponent rating](docs/screenshots/opp-rating.png) | ![Win/draw/loss by opponent rating](docs/screenshots/opp-rating-wdl.png) |
+| **Win % & Loss % by Opponent Rating** *(click to filter)*: games, win rate and loss rate against opponents in each 100-point rating band. | **Win / Draw / Loss by Opponent Rating** *(click to filter)*: the same bands as stacked results. |
+
+#### Openings
+The opening section filters independently of the time-control charts.
+
+![Opening accuracy and book deviation](docs/screenshots/opening-accuracy.png)
+
+**Opening Accuracy & Book Deviation:** your accuracy on opening moves, how many book moves you play before leaving theory, and who left the book first (you, your opponent or neither) with the win rate for each. Pick a family and variation to narrow it down.
+
+![Opening families table](docs/screenshots/opening-families.png)
+
+**Opening Families** *(click to filter)*: every opening family you have played, per colour (the square shows white or black). It shows games, a win/draw/loss bar, win, draw and loss %, and Chess.com and Lichess accuracy for both sides with the difference.
+* Win % is colour-coded: green above 50%, amber 45–50%, red below 45%.
+* Click any column header to sort.
+* **Min games** (default 10, remembered per browser) hides small samples.
+* **Variants** drills down to individual ECO variations.
+
+![Common opening mistakes and blunders](docs/screenshots/opening-mistakes.png)
+
+**Common Mistakes & Blunders in the Opening** *(click to filter)*: the opening moves you get wrong most often. It shows how often you played each one, the average win-probability drop, and how often those games were lost. Click a row to see exactly those games.
+
+#### Time Management
+This section shows how you use your clock. It follows the dashboard's filters, and daily games are excluded.
+
+![Time management summary](docs/screenshots/time-summary.png)
+
+**Summary:**
+* Your average move time.
+* Average thinking time before a blunder, compared with good moves.
+* The share of moves played with little time **left on the game clock**, and the blunders made then.
+
+The time-pressure threshold defaults to under 20 s left; choose 10, 20, 30 or 60 s.
+
+| | |
+| :---: | :---: |
+| ![Average time per move](docs/screenshots/time-per-move.png) | ![Thinking time by move quality](docs/screenshots/time-by-quality.png) |
+| **Average Time per Move:** your time per move number against your opponents'. | **Thinking Time by Move Quality:** average seconds spent on each class of move, from brilliant to blunder. |
+| ![Blunders vs clock left](docs/screenshots/blunders-clock.png) | ![Blunders vs thinking time](docs/screenshots/blunders-think.png) |
+| **Blunders vs Clock Left:** blunder rate (and mistakes + misses + blunders) by time left before the move. Buckets under the time-pressure threshold are highlighted, with opponents shown for comparison. | **Blunders vs Thinking Time:** how often a move is a blunder for each amount of thinking time. |
+
+![Your blunders by thinking time](docs/screenshots/blunders-by-think-time.png)
+
+**Your Blunders by Thinking Time:** every blunder, grouped by how long you thought (under 2 s up to 60 s+).
+* Sort by most recent, longest think or biggest swing.
+* Optionally show only blunders made with under N s left on the clock.
+* Click a row to replay the game.
+
+The clock charts need per-move clock times. Newly analyzed games have them, and **Data → Reclassify moves** adds them for existing games.
+
+#### Games Explorer
+
+![Games explorer](docs/screenshots/games-explorer.png)
+
+**Games Explorer:** a paginated log of every game matching the filters. Each game shows:
+* its outcome and how it ended;
+* badges for cause, game dynamics, ending phase and endgame state;
+* the opening, move count and book moves, and who left book first;
+* Chess.com and Lichess accuracies.
+
+Filter it by result or opening, and click a row to replay the game.
 
 ### Move Classifications
 | Class | Meaning |
@@ -245,8 +344,13 @@ The dashboard works on phones in both orientations. Below desktop width the seco
 ### Data Page: Sync & Reclassify
 Click **Data** in the header to import games, run Stockfish and reclassify moves. See [Loading & Analyzing Games](#loading--analyzing-games).
 
+![Data page: sync, reclassify, re-analyze and recent runs](docs/screenshots/data-page.png)
+
 ### Individual Game Replay & Stockfish Modal
 Click any game row (or its **Replay** button) to open the interactive board modal:
+
+![Game replay at a brilliant move, with the Stockfish advantage graph](docs/screenshots/game-replay.png)
+
 * Step through moves with on-screen controls or **Left/Right/Up/Down arrow keys**, flip board orientation, and copy raw PGN.
 * View the interactive **Evaluation Swing Chart** across plies.
 * Compare **Chess.com (CAPS)** and **Lichess** accuracies and differentials for both **You** and **Opponent**, alongside per-side move quality tallies (`!!` Brilliant, `!` Great, `?!` Inaccuracy, `?` Mistake, `??` Blunder).
