@@ -151,6 +151,7 @@ export default function GameModal({
   onClose,
   highlightMoveNum = null,
   highlightMoveSan = "",
+  initialPly = null,
 }) {
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -177,20 +178,20 @@ export default function GameModal({
       .then((r) => r.json())
       .then((d) => {
         setDetail(d);
-        let initialPly = 0;
-        if (highlightMoveNum != null || highlightMoveSan) {
+        let startPly = initialPly ?? 0;
+        if (initialPly == null && (highlightMoveNum != null || highlightMoveSan)) {
           const targetMv = (d?.moves || []).find(
             (mv) =>
               mv.is_player !== false &&
               (highlightMoveNum == null || Math.ceil(mv.ply / 2) === highlightMoveNum) &&
               (!highlightMoveSan || mv.move_san === highlightMoveSan)
           );
-          if (targetMv?.ply) initialPly = targetMv.ply;
+          if (targetMv?.ply) startPly = targetMv.ply;
         }
-        setPlyIndex(initialPly);
+        setPlyIndex(startPly);
       })
       .finally(() => setLoading(false));
-  }, [gameId, highlightMoveNum, highlightMoveSan]);
+  }, [gameId, highlightMoveNum, highlightMoveSan, initialPly]);
 
   const { positions, sanHistory } = useMemo(() => {
     if (!detail?.game?.pgn_raw) return { positions: [], sanHistory: [] };

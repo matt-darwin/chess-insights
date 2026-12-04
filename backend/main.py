@@ -2774,6 +2774,7 @@ def _ai_response(out: dict) -> dict:
         "seconds": out.get("seconds"),
         "deep": out.get("deep", False),
         "deep_fallback": out.get("deep_fallback", False),
+        "deep_fallback_reason": out.get("deep_fallback_reason"),
     }
 
 
@@ -2792,6 +2793,102 @@ def ai_status(request: Request, x_admin_token: Optional[str] = Header(None)):
     return st
 
 
+def _load_game_for_ai(conn, game_id: str) -> tuple[dict, list[dict]]:
+    """Game detail plus per-move clock times, as the AI prompts need them."""
+    detail = get_game_detail(game_id)
+    game, moves = detail["game"], detail["moves"]
+    with conn.cursor() as cur:
+        db.execute(cur, "SELECT ply, clock_sec FROM moves WHERE game_id = %s", (game_id,))
+        clocks = {int(r["ply"]): r["clock_sec"] for r in cur.fetchall()}
+    for mv in moves:
+        mv["clock_sec"] = clocks.get(int(mv["ply"]))
+    return game, moves
+
+
+class AIBatchRequest(BaseModel):
+    game_ids: list[str]
+    refresh: bool = False
+    deep: bool = False
+
+
+AI_BATCH_MAX_GAMES = 10
+
+
+# Registered before /api/ai/games/{game_id} so "batch" is not taken for a game id.
+@app.post("/api/ai/games/batch")
+def ai_review_games_batch(req: AIBatchRequest, request: Request, x_admin_token: Optional[str] = Header(None)):
+    """Review up to 10 games in one Gemini request: an overall summary plus a short review of
+    each game. Each game's review is also saved as that game's single review."""
+    _require_admin(request, x_admin_token, "use the AI coach")
+    if not ai.enabled():
+        raise HTTPException(status_code=503, detail="Gemini is not configured (set GEMINI_API_KEY)")
+    ids = list(dict.fromkeys(str(g).strip() for g in req.game_ids if str(g).strip()))
+    if not ids:
+        raise HTTPException(status_code=400, detail="Select at least one game")
+    if len(ids) > AI_BATCH_MAX_GAMES:
+        raise HTTPException(status_code=400, detail=f"Select at most {AI_BATCH_MAX_GAMES} games")
+
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        items, skipped = [], []
+        for gid in ids:
+            try:
+                game, moves = _load_game_for_ai(conn, gid)
+            except HTTPException:
+                skipped.append({"game_id": gid, "reason": "not found"})
+                continue
+            if not game.get("analyzed") or not moves:
+                skipped.append({"game_id": gid, "reason": "not analysed by Stockfish yet"})
+                continue
+            items.append((game, moves))
+        if not items:
+            raise HTTPException(status_code=409, detail="None of the selected games have been analysed by Stockfish yet")
+
+        prompt = ai.build_batch_prompt(items)
+        try:
+            out = ai.cached_generate(
+                conn, DB_BACKEND, "batch", ",".join(g["game_id"] for g, _ in items),
+                ai.COACH_SYSTEM, prompt, ai.BATCH_SCHEMA, req.refresh, request.state.user_email,
+                postprocess=lambda r: ai.fix_batch(r, items), deep=req.deep, per_attempt=180,
+            )
+        except ai.AIError as exc:
+            _raise_ai(exc)
+
+        # Save each game's review as its single-game review too, so opening the game shows it.
+        if not out.get("cached") and not out.get("deep_fallback"):
+            kind = "game-deep" if req.deep else "game"
+            by_id = {g["game_id"]: g for g in out["result"].get("games", []) if not g.get("missing")}
+            for game, moves in items:
+                review = by_id.get(str(game["game_id"]))
+                if not review:
+                    continue
+                single = {k: v for k, v in review.items() if k != "game_id"}
+                key = ai.cache_key(kind, ai.build_game_prompt(game, moves), deep=req.deep)
+                ai.cache_put(conn, DB_BACKEND, key, kind, str(game["game_id"]), out["model"],
+                             single, request.state.user_email)
+
+    resp = _ai_response(out)
+    resp["games_meta"] = [
+        {
+            "game_id": str(g["game_id"]),
+            "url": g.get("url"),
+            "played_at": g["played_at"].isoformat() if hasattr(g.get("played_at"), "isoformat") else g.get("played_at"),
+            "time_class": g.get("time_class"),
+            "player_color": g.get("player_color"),
+            "player_rating": g.get("player_rating"),
+            "opponent_rating": g.get("opponent_rating"),
+            "result": g.get("result"),
+            "termination": g.get("win_termination") if g.get("result") == "win" else g.get("termination"),
+            "opening_name": g.get("opening_name"),
+            "eco_code": g.get("eco_code"),
+            "accuracy": g.get("chesscom_accuracy"),
+            "opp_accuracy": g.get("opp_chesscom_accuracy"),
+        }
+        for g, _ in items
+    ]
+    resp["skipped"] = skipped
+    return resp
+
+
 @app.post("/api/ai/games/{game_id}")
 def ai_review_game(
     game_id: str,
@@ -2803,16 +2900,10 @@ def ai_review_game(
     _require_admin(request, x_admin_token, "use the AI coach")
     if not ai.enabled():
         raise HTTPException(status_code=503, detail="Gemini is not configured (set GEMINI_API_KEY)")
-    detail = get_game_detail(game_id)
-    game, moves = detail["game"], detail["moves"]
-    if not game.get("analyzed") or not moves:
-        raise HTTPException(status_code=409, detail="This game hasn't been analysed by Stockfish yet")
     with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
-        with conn.cursor() as cur:
-            db.execute(cur, "SELECT ply, clock_sec FROM moves WHERE game_id = %s", (game_id,))
-            clocks = {int(r["ply"]): r["clock_sec"] for r in cur.fetchall()}
-        for mv in moves:
-            mv["clock_sec"] = clocks.get(int(mv["ply"]))
+        game, moves = _load_game_for_ai(conn, game_id)
+        if not game.get("analyzed") or not moves:
+            raise HTTPException(status_code=409, detail="This game hasn't been analysed by Stockfish yet")
         prompt = ai.build_game_prompt(game, moves)
         try:
             out = ai.cached_generate(

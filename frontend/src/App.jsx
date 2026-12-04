@@ -35,7 +35,8 @@ import {
 } from "lucide-react";
 import GameModal from "./GameModal";
 import TimeInsights from "./TimeInsights";
-import { AICoach } from "./AICoach";
+import { AICoach, useAIStatus, GeminiButton, DEEP_LABEL } from "./AICoach";
+import BatchReview, { BATCH_MAX } from "./BatchReview";
 import OpeningFamiliesTable from "./OpeningFamiliesTable";
 import useChartHeight from "./useChartHeight";
 
@@ -259,6 +260,15 @@ export default function App() {
   const [gameSearch, setGameSearch] = useState("");
   const [pageOffset, setPageOffset] = useState(0);
   const [selectedGameId, setSelectedGameId] = useState(null);
+  // Games ticked for a combined Gemini review (kept across pages and filter changes).
+  const [batchSel, setBatchSel] = useState([]);
+  const [batchReview, setBatchReview] = useState(null); // { ids, deep }
+  const aiStatus = useAIStatus();
+  const aiEnabled = Boolean(aiStatus?.enabled);
+  const toggleBatch = (id) =>
+    setBatchSel((sel) =>
+      sel.includes(id) ? sel.filter((x) => x !== id) : sel.length >= BATCH_MAX ? sel : [...sel, id]
+    );
   const [chartColors, setChartColors] = useState({});
   const [brilliantPage, setBrilliantPage] = useState(0);
   // Below lg the secondary filter rows collapse behind a "Filters" button.
@@ -3002,10 +3012,42 @@ export default function App() {
             </div>
           </div>
 
+          {aiEnabled && (
+            <div className="flex flex-wrap items-center gap-2 mb-3 text-xs">
+              <span className={batchSel.length ? "text-violet-200" : "text-slate-500"}>
+                {batchSel.length
+                  ? `${batchSel.length}/${BATCH_MAX} selected`
+                  : `Tick up to ${BATCH_MAX} games to review them together with Gemini`}
+              </span>
+              {batchSel.length > 0 && (
+                <>
+                  <GeminiButton small onClick={() => setBatchReview({ ids: batchSel, deep: false })}>
+                    Review selected with Gemini
+                  </GeminiButton>
+                  {aiStatus?.deep_model && (
+                    <button
+                      onClick={() => setBatchReview({ ids: batchSel, deep: true })}
+                      className="text-violet-300/80 hover:text-violet-100 px-2 py-1.5 cursor-pointer"
+                    >
+                      {DEEP_LABEL}
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setBatchSel([])}
+                    className="text-slate-500 hover:text-slate-300 px-2 py-1.5 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead className="text-xs uppercase text-slate-400 border-b border-slate-800">
                 <tr>
+                  {aiEnabled && <th className="py-3 pl-2 pr-0 w-6" aria-label="Select for Gemini review" />}
                   <th className="py-3 px-2">Date</th>
                   <th className="py-3 px-2">Time</th>
                   <th className="py-3 px-2">Color</th>
@@ -3035,8 +3077,26 @@ export default function App() {
                     <tr
                       key={g.game_id}
                       onClick={() => setSelectedGameId(g.game_id)}
-                      className="hover:bg-slate-800/50 cursor-pointer transition"
+                      className={`hover:bg-slate-800/50 cursor-pointer transition ${
+                        batchSel.includes(g.game_id) ? "bg-violet-500/10" : ""
+                      }`}
                     >
+                      {aiEnabled && (
+                        <td className="py-2.5 pl-2 pr-0" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            checked={batchSel.includes(g.game_id)}
+                            disabled={!batchSel.includes(g.game_id) && batchSel.length >= BATCH_MAX}
+                            onChange={() => toggleBatch(g.game_id)}
+                            title={
+                              !batchSel.includes(g.game_id) && batchSel.length >= BATCH_MAX
+                                ? `At most ${BATCH_MAX} games per review`
+                                : "Select for a combined Gemini review"
+                            }
+                            className="w-3.5 h-3.5 accent-violet-500 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                          />
+                        </td>
+                      )}
                       <td className="py-2.5 px-2 text-xs text-slate-300 whitespace-nowrap">
                         {new Date(g.played_at).toLocaleDateString()}
                       </td>
@@ -3226,6 +3286,14 @@ export default function App() {
           </div>
         </ChartCard>
       </div>
+
+      {batchReview && (
+        <BatchReview
+          gameIds={batchReview.ids}
+          deep={batchReview.deep}
+          onClose={() => setBatchReview(null)}
+        />
+      )}
 
       {/* Interactive Game Replay Modal */}
       {selectedGameId && (

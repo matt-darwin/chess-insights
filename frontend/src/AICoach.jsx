@@ -9,8 +9,8 @@ function authHeaders() {
   return token ? { "X-Admin-Token": token } : {};
 }
 
-const DEEP_LABEL = "Deep review";
-function modelName(id) {
+export const DEEP_LABEL = "Deep review";
+export function modelName(id) {
   if (!id) return "";
   return id
     .replace(/^gemini-/, "Gemini ")
@@ -39,7 +39,7 @@ export function useAIStatus() {
   return status;
 }
 
-async function postJSON(url, body) {
+export async function postJSON(url, body) {
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders() },
@@ -55,7 +55,7 @@ async function postJSON(url, body) {
   return json;
 }
 
-function timeAgo(iso) {
+export function timeAgo(iso) {
   if (!iso) return "";
   const then = new Date(iso.endsWith("Z") || iso.includes("+") ? iso : `${iso}Z`);
   const mins = Math.round((Date.now() - then.getTime()) / 60000);
@@ -97,11 +97,12 @@ function Footer({ meta, onRegenerate, onDeep, deepModel, loading }) {
   );
 }
 
-function DeepBadge({ meta, deepModel }) {
+export function DeepBadge({ meta, deepModel }) {
   if (!meta?.deep) return null;
   return meta.deep_fallback ? (
     <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-md px-2 py-1">
-      {modelName(deepModel)} was busy, so this answer came from {meta.model}. Try {DEEP_LABEL} again later.
+      {modelName(deepModel)} {meta.deep_fallback_reason || "was busy"}, so this answer came from {meta.model}. Try{" "}
+      {DEEP_LABEL} again later.
     </p>
   ) : (
     <span className="inline-flex items-center gap-1 text-[11px] text-violet-200 bg-violet-500/15 border border-violet-500/40 rounded-md px-2 py-0.5">
@@ -110,11 +111,11 @@ function DeepBadge({ meta, deepModel }) {
   );
 }
 
-function deepThinking(deepModel) {
+export function deepThinking(deepModel) {
   return `${modelName(deepModel)} is thinking. Deep reviews can take a few minutes…`;
 }
 
-function Thinking({ label }) {
+export function Thinking({ label }) {
   return (
     <div className="flex items-center gap-2 text-sm text-slate-400 py-6 justify-center">
       <Loader2 className="w-4 h-4 animate-spin text-violet-400" /> {label}
@@ -122,7 +123,7 @@ function Thinking({ label }) {
   );
 }
 
-function ErrorNote({ message }) {
+export function ErrorNote({ message }) {
   return (
     <div className="flex items-start gap-2 text-sm text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg p-3">
       <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" /> {message}
@@ -181,47 +182,7 @@ export function GameAIReview({ gameId, onJumpToPly }) {
       {r && (
         <div className={`space-y-4 text-sm ${state.loading ? "opacity-60" : ""}`}>
           <DeepBadge meta={state.data} deepModel={deepModel} />
-          <p className="text-slate-200 leading-relaxed">{r.summary}</p>
-
-          {r.turning_points?.length > 0 && (
-            <div>
-              <h4 className="text-[11px] uppercase tracking-wider text-slate-400 mb-1.5">
-                Turning points · click to jump to the move
-              </h4>
-              <ul className="space-y-1.5">
-                {r.turning_points.map((tp) => (
-                  <li key={tp.ply}>
-                    <button
-                      onClick={() => onJumpToPly?.(tp.ply)}
-                      className="w-full text-left flex gap-3 items-start p-2 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-800 cursor-pointer"
-                    >
-                      <span
-                        className={`shrink-0 font-mono text-xs px-1.5 py-0.5 rounded border ${
-                          tp.side === "you"
-                            ? "text-sky-300 border-sky-500/40 bg-sky-500/10"
-                            : "text-amber-300 border-amber-500/40 bg-amber-500/10"
-                        }`}
-                      >
-                        {tp.move}
-                      </span>
-                      <span className="text-slate-300 text-xs leading-relaxed">{tp.comment}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <PointList icon={ThumbsUp} tone="emerald" title="What went well" items={r.strengths} />
-            <PointList icon={Target} tone="amber" title="To work on" items={r.improvements} />
-          </div>
-
-          {r.lesson && (
-            <p className="flex gap-2 items-start text-violet-100 bg-violet-500/10 border border-violet-500/30 rounded-lg p-3 text-sm">
-              <Lightbulb className="w-4 h-4 shrink-0 mt-0.5 text-violet-300" /> {r.lesson}
-            </p>
-          )}
+          <ReviewBody r={r} onJumpToPly={onJumpToPly} />
           <Footer
             meta={state.data}
             loading={state.loading}
@@ -235,6 +196,55 @@ export function GameAIReview({ gameId, onJumpToPly }) {
   );
 }
 
+// The per-game review: summary, clickable turning points, strengths / to-work-on, lesson.
+export function ReviewBody({ r, onJumpToPly }) {
+  return (
+    <>
+      <p className="text-slate-200 leading-relaxed">{r.summary}</p>
+
+      {r.turning_points?.length > 0 && (
+        <div>
+          <h4 className="text-[11px] uppercase tracking-wider text-slate-400 mb-1.5">
+            Turning points · click to jump to the move
+          </h4>
+          <ul className="space-y-1.5">
+            {r.turning_points.map((tp) => (
+              <li key={tp.ply}>
+                <button
+                  onClick={() => onJumpToPly?.(tp.ply)}
+                  className="w-full text-left flex gap-3 items-start p-2 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-800 cursor-pointer"
+                >
+                  <span
+                    className={`shrink-0 font-mono text-xs px-1.5 py-0.5 rounded border ${
+                      tp.side === "you"
+                        ? "text-sky-300 border-sky-500/40 bg-sky-500/10"
+                        : "text-amber-300 border-amber-500/40 bg-amber-500/10"
+                    }`}
+                  >
+                    {tp.move}
+                  </span>
+                  <span className="text-slate-300 text-xs leading-relaxed">{tp.comment}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <PointList icon={ThumbsUp} tone="emerald" title="What went well" items={r.strengths} />
+        <PointList icon={Target} tone="amber" title="To work on" items={r.improvements} />
+      </div>
+
+      {r.lesson && (
+        <p className="flex gap-2 items-start text-violet-100 bg-violet-500/10 border border-violet-500/30 rounded-lg p-3 text-sm">
+          <Lightbulb className="w-4 h-4 shrink-0 mt-0.5 text-violet-300" /> {r.lesson}
+        </p>
+      )}
+    </>
+  );
+}
+
 const TONES = {
   emerald: { text: "text-emerald-300", icon: "text-emerald-400" },
   rose: { text: "text-rose-300", icon: "text-rose-400" },
@@ -242,7 +252,7 @@ const TONES = {
   sky: { text: "text-sky-300", icon: "text-sky-400" },
 };
 
-function PointList({ icon: Icon, tone, title, items }) {
+export function PointList({ icon: Icon, tone, title, items }) {
   if (!items?.length) return null;
   const t = TONES[tone];
   return (
