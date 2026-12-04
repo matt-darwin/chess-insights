@@ -341,6 +341,17 @@ Filter it by result or opening, and click a row to replay the game.
 ### Mobile
 The dashboard works on phones in both orientations. Below desktop width the secondary filters fold behind a **Filters** button. In landscape, charts are sized to fit the screen and paired two-up, and the game replay shows the board beside the analysis.
 
+### AI Coach (Google Gemini)
+With a `GEMINI_API_KEY` set, **Review with Gemini** buttons appear in three places for admins (`admin_emails` on Google Cloud; anyone locally, or whoever has the `ADMIN_TOKEN` if one is set). Other viewers don't see them, so they can't use up the shared free-tier quota. Gemini works from the Stockfish evaluations and statistics, so it explains why things happened rather than calculating lines itself (language models can't calculate chess reliably):
+* **Game replay:** a review of the game with a summary, the turning points (click one to jump the board to that move), what went well, what to work on, and a one-line lesson.
+* **Dashboard:** under the filter bar (overall review), above the opening analytics (openings review) and above Time Management (clock review). Each covers the games matching the current filters, with a headline, strengths, weaknesses and next steps that quote the underlying numbers.
+
+**Deep review** asks a larger model (Gemini 4 Hydrogen by default) for a more thorough answer. It is slower and often busy on the free tier, so it is only used when you click it. If it doesn't answer within 3 minutes, Gemini 3.5 Flash answers instead and the review says so.
+
+Answers are saved in the database: asking again for the same game, or the same filters before new games arrive, returns instantly without using quota. **Regenerate** asks Gemini again. The free tier has per-minute and daily request limits; if one is hit, the app says so. AI commentary can be wrong; the engine numbers are the source of truth.
+
+To enable it, create a key at [Google AI Studio](https://aistudio.google.com/apikey) (ideally in the same Google Cloud project) and set `GEMINI_API_KEY` in `.env`. For Google Cloud, `deploy.sh` picks the key up from `.env.cloud` or `.env` (or set `gemini_api_key` in `terraform.tfvars`) and stores it in Secret Manager.
+
 ### Data Page: Sync & Reclassify
 Click **Data** in the header to import games, run Stockfish and reclassify moves. See [Loading & Analyzing Games](#loading--analyzing-games).
 
@@ -393,6 +404,18 @@ Set in `.env` (or the file passed with `--env-file`). On Google Cloud, Terraform
 | `ONLY_LATEST_ARCHIVE` | `false` | CLI runs: fetch only the two most recent monthly archives. |
 | `ARCHIVES_LIMIT` | `0` | CLI runs: if `> 0`, fetch only the *N* most recent archives. |
 
+**AI coach (optional)**
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `GEMINI_API_KEY` | *(unset)* | Google Gemini API key. Without it the AI buttons are hidden. On Google Cloud, `deploy.sh` stores it in Secret Manager. |
+| `GEMINI_MODEL` | `gemini-3.5-flash` | Main model. |
+| `GEMINI_FALLBACK_MODELS` | `gemini-flash-latest,gemini-flash-lite-latest` | Tried in order when the main model is overloaded or times out (free-tier models often return "high demand" errors). |
+| `GEMINI_THINKING_LEVEL` | `low` | Gemini thinking level; `low` keeps answers to a few seconds. Empty lets the model decide. |
+| `GEMINI_TIMEOUT_SECONDS` | `60` | Per-model request timeout. |
+| `GEMINI_DEEP_MODEL` | `gemini-4-hydrogen` | Model for the on-request **Deep review**. Empty hides the option. |
+| `GEMINI_DEEP_TIMEOUT_SECONDS` | `180` | How long a deep review may take before the main model answers instead. |
+
 **Runs & access control**
 
 | Variable | Default | Description |
@@ -406,7 +429,7 @@ Set in `.env` (or the file passed with `--env-file`). On Google Cloud, Terraform
 
 ## Privacy
 
-See [PRIVACY.md](PRIVACY.md) for what the cloud deployment stores about people who sign in (in short: your Google email, only for access control and run history).
+See [PRIVACY.md](PRIVACY.md) for what the cloud deployment stores about people who sign in (in short: your Google email, only for access control, run history and saved AI reviews), and what the optional AI coach sends to Google.
 
 ---
 

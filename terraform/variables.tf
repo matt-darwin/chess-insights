@@ -192,6 +192,34 @@ variable "contact_email" {
   type        = string
 }
 
+# ------------------------------------------------------------------------------
+# Optional AI coach (Google Gemini API, free tier)
+# ------------------------------------------------------------------------------
+variable "gemini_api_key" {
+  description = "Gemini API key for the AI coach (empty disables it). deploy.sh fills it from GEMINI_API_KEY in .env.cloud or .env when unset."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "gemini_model" {
+  description = "Gemini model for the AI coach"
+  type        = string
+  default     = "gemini-3.5-flash"
+}
+
+variable "gemini_fallback_models" {
+  description = "Comma-separated Gemini models tried in order when the main model is overloaded"
+  type        = string
+  default     = "gemini-flash-latest,gemini-flash-lite-latest"
+}
+
+variable "gemini_deep_model" {
+  description = "Gemini model for the on-request Deep review (empty hides it)"
+  type        = string
+  default     = "gemini-4-hydrogen"
+}
+
 variable "analysis_workers" {
   description = "Parallel Stockfish worker processes inside the Cloud Run Job (one per vCPU)"
   type        = number

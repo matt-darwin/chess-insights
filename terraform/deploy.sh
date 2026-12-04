@@ -39,6 +39,19 @@ fi
 
 REGISTRY="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}"
 
+# AI coach: reuse GEMINI_API_KEY from the local env files unless terraform.tfvars or
+# TF_VAR_gemini_api_key already sets it. The key goes to Secret Manager, never into images.
+if [[ -z "${TF_VAR_gemini_api_key:-}" ]] && ! grep -qE '^[[:space:]]*gemini_api_key[[:space:]]*=' terraform.tfvars; then
+  for env_file in "$REPO_ROOT/.env.cloud" "$REPO_ROOT/.env"; do
+    gemini_key="$(grep -E '^GEMINI_API_KEY=' "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"'" || true)"
+    if [[ -n "$gemini_key" ]]; then
+      export TF_VAR_gemini_api_key="$gemini_key"
+      echo "==> AI coach: using GEMINI_API_KEY from $(basename "$env_file")"
+      break
+    fi
+  done
+fi
+
 echo "==> 1/4 Initializing Terraform..."
 terraform init
 

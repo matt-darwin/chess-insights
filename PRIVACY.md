@@ -1,6 +1,6 @@
 # Privacy Policy: Chess Insights
 
-_Last updated: 30 November 2026_
+_Last updated: 4 December 2026_
 
 Chess Insights is a private, personal chess analytics dashboard. Access is limited to a
 small number of invited people. This policy explains what information is handled when you
@@ -25,6 +25,7 @@ The app does not receive your Google password, contacts, files or any other Goog
   downloaded from Chess.com's public API, plus engine analysis of those games.
 - **Run history:** when an administrator starts a sync or analysis task, their email
   address is recorded alongside that task so the run history shows who started it.
+- **AI reviews:** saved Gemini reviews, with the email of the person who requested each one.
 
 No other information about people who view the dashboard is stored by the app.
 
@@ -41,6 +42,13 @@ There is no advertising, no third-party analytics and no tracking.
   security and troubleshooting, under its default retention.
 - **SingleStore** (AWS `us-east-1`) hosts the database containing the chess data and run
   history.
+- **Google Gemini API** (optional AI coach): when someone clicks a "Review with Gemini"
+  button, the moves, engine evaluations and statistics for that game or view are sent to
+  Google to generate the commentary. No names, usernames or email addresses are included.
+  The app uses Gemini's free tier, under which Google's terms allow it to use prompts and
+  responses to improve its products, and human reviewers may read them. Generated reviews
+  are stored in the database (with the email of the person who asked) so they can be shown
+  again without another request.
 
 Information is not sold, rented or shared with anyone else.
 

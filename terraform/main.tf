@@ -80,7 +80,10 @@ locals {
     "iam.googleapis.com",
     "iap.googleapis.com",
     "cloudresourcemanager.googleapis.com",
+    "generativelanguage.googleapis.com", # Gemini API (AI coach)
   ])
+
+  use_gemini = length(trimspace(var.gemini_api_key)) > 0
 }
 
 resource "google_project_service" "apis" {
@@ -163,6 +166,31 @@ resource "google_secret_manager_secret_version" "db_dsn" {
       error_message = "A database DSN is required. Enable manage_neon/manage_singlestore or provide db_dsn."
     }
   }
+}
+
+# Optional Gemini API key for the AI coach; only the app service can read it.
+resource "google_secret_manager_secret" "gemini_api_key" {
+  count     = local.use_gemini ? 1 : 0
+  secret_id = "${var.name_prefix}-gemini-api-key"
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "gemini_api_key" {
+  count       = local.use_gemini ? 1 : 0
+  secret      = google_secret_manager_secret.gemini_api_key[0].id
+  secret_data = var.gemini_api_key
+}
+
+resource "google_secret_manager_secret_iam_member" "api_gemini_access" {
+  count     = local.use_gemini ? 1 : 0
+  secret_id = google_secret_manager_secret.gemini_api_key[0].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.api.email}"
 }
 
 # ------------------------------------------------------------------------------
@@ -309,6 +337,34 @@ resource "google_cloud_run_v2_service" "app" {
         }
       }
 
+      dynamic "env" {
+        for_each = local.use_gemini ? [1] : []
+        content {
+          name = "GEMINI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.gemini_api_key[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      env {
+        name  = "GEMINI_MODEL"
+        value = var.gemini_model
+      }
+
+      env {
+        name  = "GEMINI_FALLBACK_MODELS"
+        value = var.gemini_fallback_models
+      }
+
+      env {
+        name  = "GEMINI_DEEP_MODEL"
+        value = var.gemini_deep_model
+      }
+
       # Probes don't go through IAP; /api/health is the one unauthenticated path.
       startup_probe {
         initial_delay_seconds = 5
@@ -327,6 +383,8 @@ resource "google_cloud_run_v2_service" "app" {
     google_project_service.apis,
     google_secret_manager_secret_version.db_dsn,
     google_secret_manager_secret_iam_member.api_db_dsn_access,
+    google_secret_manager_secret_version.gemini_api_key,
+    google_secret_manager_secret_iam_member.api_gemini_access,
   ]
 }
 
