@@ -112,7 +112,8 @@ def ensure_lines(conn, backend: str, game_id: str) -> int:
     with _engine_lock if missing else _no_lock:  # one engine at a time per API instance
         engine = chess.engine.SimpleEngine.popen_uci(engine_path) if missing else None
         try:
-            engine.configure({"Hash": 64})
+            if engine:
+                engine.configure({"Hash": 64})
             board = game.board()
             for ply, move in enumerate(game.mainline_moves(), start=1):
                 if engine and ply in missing:
