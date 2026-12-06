@@ -1,4 +1,9 @@
 FROM python:3.12-slim
+# Stockfish for on-demand engine lines (best move / alternatives) in the game replay.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends stockfish && \
+    rm -rf /var/lib/apt/lists/*
+ENV STOCKFISH_PATH=/usr/games/stockfish
 
 WORKDIR /app
 

@@ -317,6 +317,20 @@ The time-pressure threshold defaults to under 20 s left; choose 10, 20, 30 or 60
 
 The clock charts need per-move clock times. Newly analyzed games have them, and **Data → Reclassify moves** adds them for existing games.
 
+#### Sessions & Streaks
+
+![Sessions and streaks](docs/screenshots/sessions.png)
+
+A **session** is a run of games where each one starts no more than 30 minutes after the previous one ended. A gap of 10–30 minutes is a **mini break** inside the session (marked ☕). Results are measured as **score vs rating expectation**: your score minus what your and your opponents' ratings predict, in points. That way a run of stronger opponents doesn't look like tiredness. Daily games are excluded. Sessions are built from all your games in the date range, and the charts count the games that match the other filters.
+
+* **Summary:** number of sessions, typical and longest session, and how often you take mini breaks.
+* **Performance through a session:** score vs expectation (bars) and accuracy (line) by game number, by time into the session, or by games played since the last break. The box underneath names the **fatigue point**: the first point where results fall clearly below your first three games, by at least 3 points and by more than sampling noise, and stay down. If there is no such point, it says so.
+* **After wins and losses:** how the next game in the same session goes after a win, after 2+ wins, after a draw, after a loss and after 2+ losses (tilt).
+* **Breaks and session length:** playing straight on vs after a mini break, and short vs long sessions. Long sessions and play after losses are partly a choice (playing on to win rating back), so treat these as patterns, not proof.
+* **Recent sessions:** one row per session, with a square for each game (click to replay).
+
+Start times come from each game's PGN header. They are filled in for existing games when the API starts, and stored for new games at sync time.
+
 #### Games Explorer
 
 ![Games explorer](docs/screenshots/games-explorer.png)
@@ -343,11 +357,14 @@ The dashboard works on phones in both orientations. Below desktop width the seco
 
 ### AI Coach (Google Gemini)
 With a `GEMINI_API_KEY` set, **Review with Gemini** buttons appear for admins (`admin_emails` on Google Cloud; anyone locally, or whoever has the `ADMIN_TOKEN` if one is set). Other viewers don't see them, so they can't use up the shared free-tier quota. Gemini works from the Stockfish evaluations and statistics, so it explains why things happened rather than calculating lines itself (language models can't calculate chess reliably):
-* **Game replay:** a review of the game with a summary, the turning points (click one to jump the board to that move), what went well, what to work on, and a one-line lesson.
+* **Game replay:** a review of the game with a summary, the turning points (click one to jump the board to that move), what went well, what to work on, and a one-line lesson. Where a turning point was a mistake, Gemini names the **better move** and its idea. The move and its line always come from Stockfish (anything else Gemini suggests is replaced), and **Show line** plays the line on the board.
 * **Games Explorer:** tick up to 10 games and click **Review selected with Gemini** to review them in one request. The result opens with an overall review (what the games have in common, recurring patterns and what to work on, citing games as Game 1, Game 2…), then a pager to step through each game's own review. Clicking a turning point opens that game's replay at the move. Each game's review is also saved, so opening the game on its own shows it straight away.
-* **Dashboard:** under the filter bar (overall review), above the opening analytics (openings review) and above Time Management (clock review). Each covers the games matching the current filters, with a headline, strengths, weaknesses and next steps that quote the underlying numbers.
+* **Chat:** **Chat with Gemini** under a game review or a multi-game review, or **Chat about these** for ticked games, starts a conversation about those games. Gemini keeps the whole conversation (and the earlier review) as context, so you can follow up ("is that the same mistake as in Game 2?"). **Add games** brings more games into the discussion (up to 20). Chats are saved: **Saved Gemini chats** above the Games Explorer lists them to carry on or delete. Tick **Deep** to have Gemini 4 Hydrogen answer a message.
+* **Dashboard:** under the filter bar (overall review), above the opening analytics (openings review), above Time Management (clock review) and above Sessions & Streaks (session habits, fatigue and tilt). Each covers the games matching the current filters, with a headline, strengths, weaknesses and next steps that quote the underlying numbers.
 
 ![Gemini review of several games](docs/screenshots/ai-batch-review.png)
+
+![Chatting with Gemini about a game](docs/screenshots/ai-chat.png)
 
 **Deep review** asks a larger model (Gemini 4 Hydrogen by default) for a more thorough answer. It is slower and often busy on the free tier, so it is only used when you click it. If it doesn't answer within 3 minutes, Gemini 3.5 Flash answers instead and the review says so.
 
@@ -369,6 +386,11 @@ Click any game row (or its **Replay** button) to open the interactive board moda
 * View the interactive **Evaluation Swing Chart** across plies.
 * Compare **Chess.com (CAPS)** and **Lichess** accuracies and differentials for both **You** and **Opponent**, alongside per-side move quality tallies (`!!` Brilliant, `!` Great, `?!` Inaccuracy, `?` Mistake, `??` Blunder).
 * Inspect move-by-move centipawn evaluations, win-percentage drops, move classifications, and clock time spent per move.
+* **Engine alternatives:** when the move on the board wasn't Stockfish's choice, a blue arrow shows the better move. The panel under the board names it (and the engine's second choice) with its line. **Show line** plays the line on the board (arrow keys step through it; Esc or **Back to game** returns).
+
+![Engine alternative and its line](docs/screenshots/engine-line.png)
+
+New analyses store each position's best move, line and second choice as they go. Older games get them the first time they are opened or reviewed: the API runs Stockfish on just the positions where the move cost something, which takes a few seconds once.
 
 ---
 
@@ -462,12 +484,17 @@ chess-insights/
 │   ├── classification.py            # Move classification rules (shared by analysis and reclassification)
 │   ├── reclassify.py                # Re-apply brilliant/great/miss rules and fill clock times (no engine)
 │   ├── brilliance.py                # Brilliant-sacrifice detection
+│   ├── sessions.py                  # Playing sessions, fatigue point, streak/tilt statistics
+│   ├── lines.py                     # Engine best moves/lines per ply (stored by analysis, or on demand)
+│   ├── ai.py                        # Gemini coach: prompts, reviews, chats, cache
 │   └── Dockerfile, requirements.txt
 ├── frontend/
 │   ├── src/Root.jsx                 # Hash router: dashboard (#/) and Data page (#/data)
 │   ├── src/App.jsx                  # Analytics dashboard, filters and game explorer
 │   ├── src/DataPage.jsx             # Start syncs / reclassification / re-analysis, run history
 │   ├── src/TimeInsights.jsx         # Time-management charts
+│   ├── src/SessionInsights.jsx      # Sessions & streaks charts
+│   ├── src/AICoach.jsx, BatchReview.jsx, AIChat.jsx  # Gemini reviews, multi-game review, chat
 │   ├── src/GameModal.jsx            # Board replay, eval chart and move breakdown
 │   └── Dockerfile, nginx.conf.template  # Local: Nginx serves the build and proxies /api/*
 └── terraform/                       # Google Cloud deployment; see terraform/README.md
@@ -497,6 +524,10 @@ Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs) (loca
 | `GET` | `/api/insights` | Aggregated KPIs, distributions, openings, move quality and mistakes for the active filters. |
 | `GET` | `/api/games` | Paginated game list supporting all dashboard filters. |
 | `GET` | `/api/games/{game_id}` | Game metadata, PGN, accuracies and ply-by-ply evaluations. |
+| `GET` | `/api/games/{game_id}/lines` | Stockfish's best move, line and second choice for each ply (computed on first request for older games). |
+| `GET` | `/api/sessions` | Playing sessions (30-minute gap rule, 10-minute mini breaks) and performance by game number, time into session, games since a break, previous results, breaks and session length; fatigue point; recent sessions. Accepts all dashboard filters. |
+| `POST` | `/api/ai/chat` | Admin: send a message to a Gemini chat about games (`chat_id`, `message`, `game_ids` for a new chat, `add_game_ids`, `seed`, `deep`). |
+| `GET` / `DELETE` | `/api/ai/chats`, `/api/ai/chats/{chat_id}` | Admin: list, open or delete saved chats. |
 | `GET` | `/api/admin/status` | Sync modes, signed-in user, admin rights, the active run and the 20 most recent runs. |
 | `GET` | `/api/time-insights/blunders` | Your blunders with per-thinking-time-bucket counts; `think_bucket` (`all`, `0`–`5`), `pressure_only`, `pressure_seconds`, `sort` (`recent` \| `think` \| `drop`), `limit`, `offset`, plus all dashboard filters. |
 | `GET` | `/api/time-insights` | Move times, time by move quality, error rates by clock left / thinking time, and recent time-pressure blunders. Accepts all dashboard filters plus `pressure_seconds` (default `20`). |

@@ -277,6 +277,7 @@ _PG_GAME_EXTRA_COLS = [
     ("end_phase", "VARCHAR(16)"),
     ("endgame_entry_state", "VARCHAR(16)"),
     ("win_termination", "VARCHAR(32)"),
+    ("started_at", "TIMESTAMPTZ"),        # from the PGN's UTCDate/UTCTime (played_at = end)
 ]
 
 _S2_GAME_EXTRA_COLS = [
@@ -291,6 +292,7 @@ _S2_GAME_EXTRA_COLS = [
     ("end_phase", "VARCHAR(16)"),
     ("endgame_entry_state", "VARCHAR(16)"),
     ("win_termination", "VARCHAR(32)"),
+    ("started_at", "DATETIME(6)"),
 ]
 
 
@@ -300,12 +302,18 @@ _PG_MOVE_EXTRA_COLS = [
     ("is_player", "BOOLEAN DEFAULT TRUE"),
     ("clock_sec", "REAL"),
     ("alt_eval_cp", "INTEGER"),
+    ("best_move_san", "VARCHAR(16)"),     # engine's top move in the position before this ply
+    ("best_line", "VARCHAR(255)"),        # its principal variation, space-separated SAN
+    ("alt_move_san", "VARCHAR(16)"),      # engine's second choice
 ]
 
 _S2_MOVE_EXTRA_COLS = [
     ("is_player", "BOOLEAN DEFAULT TRUE"),
     ("clock_sec", "FLOAT"),
     ("alt_eval_cp", "INT"),
+    ("best_move_san", "VARCHAR(16)"),
+    ("best_line", "VARCHAR(255)"),
+    ("alt_move_san", "VARCHAR(16)"),
 ]
 
 

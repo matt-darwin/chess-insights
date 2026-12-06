@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS games (
     endgame_entry_state VARCHAR(16),
     total_moves INTEGER,
     pgn_raw TEXT,
-    analyzed BOOLEAN DEFAULT FALSE
+    analyzed BOOLEAN DEFAULT FALSE,
+    started_at TIMESTAMPTZ           -- from the PGN header; played_at is the end time
 );
 
 CREATE TABLE IF NOT EXISTS moves (
@@ -40,6 +41,9 @@ CREATE TABLE IF NOT EXISTS moves (
     is_player BOOLEAN DEFAULT TRUE,
     clock_sec REAL,           -- clock remaining after the move (from [%clk])
     alt_eval_cp INTEGER,      -- second-best engine line before the move (player POV)
+    best_move_san VARCHAR(16),  -- engine's top move in the position before this ply
+    best_line VARCHAR(255),     -- its principal variation (space-separated SAN)
+    alt_move_san VARCHAR(16),   -- engine's second choice
     PRIMARY KEY (game_id, ply)
 );
 

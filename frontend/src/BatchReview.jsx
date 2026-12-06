@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Sparkles, ChevronLeft, ChevronRight, X, Layers, Target, Brain, AlertTriangle } from "lucide-react";
+import { Sparkles, ChevronLeft, ChevronRight, X, Layers, Target, Brain, AlertTriangle, MessageSquare } from "lucide-react";
 import GameModal from "./GameModal";
+import { AIChat } from "./AIChat";
 import {
   useAIStatus,
   postJSON,
@@ -67,6 +68,7 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
   const [state, setState] = useState({ loading: true, data: null, error: null, deep: false });
   const [page, setPage] = useState(0);
   const [openGame, setOpenGame] = useState(null); // { gameId, ply, review }
+  const [chatOpen, setChatOpen] = useState(false);
 
   const run = (refresh = false, deep = false) => {
     setState((s) => ({ ...s, loading: true, error: null, deep }));
@@ -102,7 +104,8 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
       batch_size: games.length,
     };
   }, [current, data, games.length]);
-  const open = (ply = null) => setOpenGame({ gameId: current.game_id, ply, review: currentReview });
+  const open = (ply = null, line = null) =>
+    setOpenGame({ gameId: current.game_id, ply, review: currentReview, line });
 
   // Keyboard: Escape closes, arrows page (unless the game replay is open on top).
   useEffect(() => {
@@ -226,7 +229,11 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
                           it on its own.
                         </p>
                       ) : (
-                        <ReviewBody r={current} onJumpToPly={(ply) => open(ply)} />
+                        <ReviewBody
+                          r={current}
+                          onJumpToPly={(ply) => open(ply)}
+                          onShowLine={(ply, line) => open(ply, line)}
+                        />
                       )}
                     </div>
                   )}
@@ -259,6 +266,26 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
                   </button>
                 </span>
               </div>
+
+              {chatOpen ? (
+                <AIChat
+                  gameIds={games.filter((g) => !g.missing).map((g) => g.game_id)}
+                  initialGames={(data.games_meta || []).filter((m) => games.some((g) => g.game_id === m.game_id && !g.missing))}
+                  seed={{ kind: "multi-game review", ...data.result }}
+                  onOpenGame={(gid) => {
+                    const i = games.findIndex((g) => g.game_id === gid);
+                    if (i >= 0) setPage(i);
+                    setOpenGame({ gameId: gid, ply: null, review: null });
+                  }}
+                />
+              ) : (
+                <button
+                  onClick={() => setChatOpen(true)}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl border border-dashed border-violet-500/40 text-sm text-violet-200 hover:bg-violet-500/10 cursor-pointer"
+                >
+                  <MessageSquare className="w-4 h-4" /> Chat with Gemini about these games
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -268,6 +295,7 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
         <GameModal
           gameId={openGame.gameId}
           initialPly={openGame.ply}
+          initialLine={openGame.line}
           aiReview={openGame.review}
           onClose={() => setOpenGame(null)}
         />

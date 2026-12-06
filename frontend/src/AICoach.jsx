@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Sparkles, RefreshCw, ThumbsUp, AlertTriangle, Target, Lightbulb, Loader2, Brain } from "lucide-react";
+import { Sparkles, RefreshCw, ThumbsUp, AlertTriangle, Target, Lightbulb, Loader2, Brain, Cpu } from "lucide-react";
 
 // The AI coach is admin-only. Locally with ADMIN_TOKEN set, send the token saved on the
 // Data page; behind IAP the signed-in admin's identity is enough.
@@ -157,7 +157,7 @@ export function GeminiButton({ onClick, loading, children = "Ask Gemini", small 
 // Single-game review (Game modal)
 // ------------------------------------------------------------------------------
 // `initial` is an already-fetched review (e.g. from a batch review), shown without asking again.
-export function GameAIReview({ gameId, onJumpToPly, initial = null }) {
+export function GameAIReview({ gameId, onJumpToPly, onShowLine, onDiscuss, initial = null }) {
   const status = useAIStatus();
   const deepModel = status?.deep_model;
   const [state, setState] = useState(
@@ -195,7 +195,15 @@ export function GameAIReview({ gameId, onJumpToPly, initial = null }) {
       {r && (
         <div className={`space-y-4 text-sm ${state.loading ? "opacity-60" : ""}`}>
           <DeepBadge meta={state.data} deepModel={deepModel} />
-          <ReviewBody r={r} onJumpToPly={onJumpToPly} />
+          <ReviewBody r={r} onJumpToPly={onJumpToPly} onShowLine={onShowLine} />
+          {onDiscuss && (
+            <button
+              onClick={() => onDiscuss(r)}
+              className="w-full flex items-center justify-center gap-2 py-2 rounded-lg border border-dashed border-violet-500/40 text-xs text-violet-200 hover:bg-violet-500/10 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> Chat with Gemini about this game
+            </button>
+          )}
           <Footer
             meta={state.data}
             loading={state.loading}
@@ -210,7 +218,7 @@ export function GameAIReview({ gameId, onJumpToPly, initial = null }) {
 }
 
 // The per-game review: summary, clickable turning points, strengths / to-work-on, lesson.
-export function ReviewBody({ r, onJumpToPly }) {
+export function ReviewBody({ r, onJumpToPly, onShowLine }) {
   return (
     <>
       <p className="text-slate-200 leading-relaxed">{r.summary}</p>
@@ -222,10 +230,10 @@ export function ReviewBody({ r, onJumpToPly }) {
           </h4>
           <ul className="space-y-1.5">
             {r.turning_points.map((tp) => (
-              <li key={tp.ply}>
+              <li key={tp.ply} className="rounded-lg bg-slate-900/70 border border-slate-800 overflow-hidden">
                 <button
                   onClick={() => onJumpToPly?.(tp.ply)}
-                  className="w-full text-left flex gap-3 items-start p-2 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-800 cursor-pointer"
+                  className="w-full text-left flex gap-3 items-start p-2 hover:bg-slate-800 cursor-pointer"
                 >
                   <span
                     className={`shrink-0 font-mono text-xs px-1.5 py-0.5 rounded border ${
@@ -238,6 +246,26 @@ export function ReviewBody({ r, onJumpToPly }) {
                   </span>
                   <span className="text-slate-300 text-xs leading-relaxed">{tp.comment}</span>
                 </button>
+                {tp.better?.move && (
+                  <div className="flex items-start gap-2 px-2 py-1.5 border-t border-slate-800 bg-sky-500/5 text-xs">
+                    <Cpu className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-400" />
+                    <span className="flex-1 text-slate-300 leading-relaxed">
+                      Better was <b className="font-mono text-sky-200">{tp.better.move}</b>
+                      {tp.better.idea ? `: ${tp.better.idea}` : ""}
+                      {tp.better.line?.length > 1 && (
+                        <span className="block font-mono text-[10.5px] text-slate-500">{tp.better.line.join(" ")}</span>
+                      )}
+                    </span>
+                    {onShowLine && tp.better.line?.length > 0 && (
+                      <button
+                        onClick={() => onShowLine(tp.ply, tp.better.line)}
+                        className="shrink-0 text-[11px] text-sky-300 hover:text-white cursor-pointer"
+                      >
+                        Show line
+                      </button>
+                    )}
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -298,6 +326,7 @@ const FOCUS_LABELS = {
   overview: { button: "Review my results with Gemini", thinking: "Gemini is reviewing your results…" },
   openings: { button: "Review my openings with Gemini", thinking: "Gemini is reviewing your openings…" },
   time: { button: "Review my time management with Gemini", thinking: "Gemini is reviewing your clock use…" },
+  sessions: { button: "Review my sessions with Gemini", thinking: "Gemini is reviewing your sessions…" },
 };
 
 /**
