@@ -3011,7 +3011,7 @@ def _game_meta(g: dict) -> dict:
 
 
 # ------------------------------------------------------------------------------
-# AI chat: a conversation about a set of games (context kept server-side in ai_chats)
+# AI chat: a conversation about a set of games (context kept server-side in ai_analyses)
 # ------------------------------------------------------------------------------
 class AIChatRequest(BaseModel):
     chat_id: Optional[str] = None

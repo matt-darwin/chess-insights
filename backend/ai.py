@@ -707,7 +707,7 @@ def fix_turning_points(result: dict, moves: list[dict]) -> dict:
 
 
 # ------------------------------------------------------------------------------
-# Chat: an ongoing conversation about a set of games, kept in ai_chats
+# Chat: an ongoing conversation about a set of games, kept in ai_analyses (kind "chat")
 # ------------------------------------------------------------------------------
 CHAT_MAX_GAMES = 20
 CHAT_HISTORY_MESSAGES = 40  # earlier messages are dropped from what Gemini sees
@@ -724,91 +724,87 @@ CHAT_RULES = (
 )
 
 
+# Chats live in ai_analyses (kind "chat", cache_key = chat id, result = the chat as JSON)
+# rather than a table of their own: SingleStore's free tier caps the number of tables.
+CHAT_KIND = "chat"
+
+
 def ensure_chat_table(conn, backend: db.BackendType) -> None:
-    ts = "DATETIME(6)" if backend == "singlestore" else "TIMESTAMPTZ"
-    text = "LONGTEXT" if backend == "singlestore" else "TEXT"
-    extra = ", SHARD KEY (chat_id)" if backend == "singlestore" else ""
-    with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS ai_chats (
-                chat_id VARCHAR(36) NOT NULL,
-                title VARCHAR(255),
-                game_ids {text} NOT NULL,
-                seed {text},
-                messages {text} NOT NULL,
-                requested_by VARCHAR(255),
-                created_at {ts} NOT NULL,
-                updated_at {ts} NOT NULL,
-                PRIMARY KEY (chat_id){extra}
-            )
-            """
-        )
-    conn.commit()
+    ensure_cache_table(conn, backend)
+
+
+def _chat_row(row) -> dict:
+    if not isinstance(row, dict):
+        row = dict(zip(("cache_key", "result", "requested_by", "created_at"), row))
+    data = json.loads(row["result"])
+    return {
+        "chat_id": row["cache_key"],
+        "title": data.get("title"),
+        "game_ids": data.get("game_ids") or [],
+        "seed": data.get("seed"),
+        "messages": data.get("messages") or [],
+        "requested_by": row.get("requested_by"),
+        "created_at": row.get("created_at"),
+        "updated_at": data.get("updated_at"),
+    }
 
 
 def chat_get(conn, chat_id: str) -> Optional[dict]:
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT chat_id, title, game_ids, seed, messages, requested_by, created_at, updated_at "
-            "FROM ai_chats WHERE chat_id = %s",
-            (chat_id,),
+            "SELECT cache_key, result, requested_by, created_at FROM ai_analyses "
+            "WHERE cache_key = %s AND kind = %s",
+            (chat_id, CHAT_KIND),
         )
         row = cur.fetchone()
-    if not row:
-        return None
-    if not isinstance(row, dict):
-        row = dict(zip(("chat_id", "title", "game_ids", "seed", "messages", "requested_by",
-                        "created_at", "updated_at"), row))
-    return {
-        **row,
-        "game_ids": json.loads(row["game_ids"]),
-        "seed": json.loads(row["seed"]) if row.get("seed") else None,
-        "messages": json.loads(row["messages"]),
-    }
+    return _chat_row(row) if row else None
 
 
 def chat_save(conn, backend: db.BackendType, chat: dict, is_new: bool) -> None:
-    now = db.normalize_dt(datetime.now(timezone.utc), backend=backend)
+    now = datetime.now(timezone.utc)
+    result = json.dumps({
+        "title": chat.get("title"),
+        "game_ids": chat["game_ids"],
+        "seed": chat.get("seed"),
+        "messages": chat["messages"],
+        "updated_at": now.isoformat(),
+    })
+    title = (chat.get("title") or "")[:255]
     with conn.cursor() as cur:
         if is_new:
             cur.execute(
-                "INSERT INTO ai_chats (chat_id, title, game_ids, seed, messages, requested_by, "
-                "created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                (chat["chat_id"], chat.get("title"), json.dumps(chat["game_ids"]),
-                 json.dumps(chat["seed"]) if chat.get("seed") else None,
-                 json.dumps(chat["messages"]), chat.get("requested_by"), now, now),
+                "INSERT INTO ai_analyses (cache_key, kind, subject, model, result, requested_by, created_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (chat["chat_id"], CHAT_KIND, title, GEMINI_MODEL, result, chat.get("requested_by"),
+                 db.normalize_dt(now, backend=backend)),
             )
         else:
             cur.execute(
-                "UPDATE ai_chats SET title = %s, game_ids = %s, messages = %s, updated_at = %s "
-                "WHERE chat_id = %s",
-                (chat.get("title"), json.dumps(chat["game_ids"]), json.dumps(chat["messages"]),
-                 now, chat["chat_id"]),
+                "UPDATE ai_analyses SET subject = %s, result = %s WHERE cache_key = %s AND kind = %s",
+                (title, result, chat["chat_id"], CHAT_KIND),
             )
     conn.commit()
 
 
 def chat_list(conn, requested_by: Optional[str], limit: int = 30) -> list[dict]:
-    where, params = ("WHERE requested_by = %s", [requested_by]) if requested_by else ("", [])
+    where, params = "WHERE kind = %s", [CHAT_KIND]
+    if requested_by:
+        where += " AND requested_by = %s"
+        params.append(requested_by)
     with conn.cursor() as cur:
-        cur.execute(
-            f"SELECT chat_id, title, game_ids, created_at, updated_at FROM ai_chats {where} "
-            f"ORDER BY updated_at DESC LIMIT {int(limit)}",
-            params,
-        )
-        rows = cur.fetchall()
-    out = []
-    for r in rows:
-        if not isinstance(r, dict):
-            r = dict(zip(("chat_id", "title", "game_ids", "created_at", "updated_at"), r))
-        out.append({**r, "games": len(json.loads(r["game_ids"]))})
-    return out
+        cur.execute(f"SELECT cache_key, result, requested_by, created_at FROM ai_analyses {where}", params)
+        rows = [_chat_row(r) for r in cur.fetchall()]
+    rows.sort(key=lambda c: c.get("updated_at") or "", reverse=True)
+    return [
+        {"chat_id": c["chat_id"], "title": c["title"], "games": len(c["game_ids"]),
+         "created_at": c["created_at"], "updated_at": c["updated_at"]}
+        for c in rows[:limit]
+    ]
 
 
 def chat_delete(conn, chat_id: str) -> None:
     with conn.cursor() as cur:
-        cur.execute("DELETE FROM ai_chats WHERE chat_id = %s", (chat_id,))
+        cur.execute("DELETE FROM ai_analyses WHERE cache_key = %s AND kind = %s", (chat_id, CHAT_KIND))
     conn.commit()
 
 
