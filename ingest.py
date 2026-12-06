@@ -17,7 +17,7 @@ import chess.pgn
 import requests
 from dotenv import load_dotenv
 
-from backend import db, jobs, reclassify
+from backend import db, jobs, lines, reclassify, sessions
 from backend.classification import classify_move, cp_to_win_pct
 
 load_dotenv()
@@ -407,7 +407,8 @@ def analyze_single_game_task(task: tuple) -> dict | None:
 
         eval_series.append(20)
         move_records.append(
-            (game_id, ply, san, "opening", 20, 0.0, "best", time_spent, is_player_turn, clk, None)
+            (game_id, ply, san, "opening", 20, 0.0, "best", time_spent, is_player_turn, clk, None,
+             None, None, None)
         )
 
     def _analyse_multipv(b: chess.Board, is_new_game: bool = False):
@@ -431,6 +432,8 @@ def analyze_single_game_task(task: tuple) -> dict | None:
         init_infos = _analyse_multipv(board, is_new_game=True)
         prev_win_pct = cp_to_win_pct(init_infos[0]["score"].pov(pov).score(mate_score=1000))
         prev_pv1_move = init_infos[0].get("pv", [None])[0]
+        prev_pv = init_infos[0].get("pv")
+        prev_pv2_move = init_infos[1].get("pv", [None])[0] if len(init_infos) > 1 and init_infos[1].get("pv") else None
         prev_pv2_cp = (
             init_infos[1]["score"].pov(pov).score(mate_score=1000)
             if len(init_infos) > 1 and "score" in init_infos[1]
@@ -440,6 +443,8 @@ def analyze_single_game_task(task: tuple) -> dict | None:
     else:
         prev_win_pct = 50.0
         prev_pv1_move = None
+        prev_pv = None
+        prev_pv2_move = None
         prev_pv2_cp = None
         prev_pv2_win_pct = None
     # Win% the previous move gave away (from its mover's view), for "miss" detection.
@@ -469,6 +474,7 @@ def analyze_single_game_task(task: tuple) -> dict | None:
 
         mat_before = material_balance(board, mover_color)
         is_sacrifice = evaluate_true_sacrifice(board, move, mover_color)
+        best_san, best_line, alt_san = lines.line_fields(board, prev_pv, prev_pv2_move)
         board.push(move)
         mat_after = material_balance(board, mover_color)
 
@@ -525,7 +531,7 @@ def analyze_single_game_task(task: tuple) -> dict | None:
             player_caps_accuracies.append(win_drop_to_caps2_accuracy(win_drop))
             move_records.append(
                 (game_id, ply, san, phase, score, win_drop, classification, time_spent, True,
-                 clk, prev_pv2_cp)
+                 clk, prev_pv2_cp, best_san, best_line, alt_san)
             )
         else:
             prev_opp_win_pct = 100.0 - prev_win_pct
@@ -553,11 +559,13 @@ def analyze_single_game_task(task: tuple) -> dict | None:
             opp_caps_accuracies.append(win_drop_to_caps2_accuracy(opp_win_drop))
             move_records.append(
                 (game_id, ply, san, phase, score, opp_win_drop, opp_class, time_spent, False,
-                 clk, prev_pv2_cp)
+                 clk, prev_pv2_cp, best_san, best_line, alt_san)
             )
 
         prev_win_pct = curr_win_pct
         prev_pv1_move = info.get("pv", [None])[0]
+        prev_pv = info.get("pv")
+        prev_pv2_move = infos[1].get("pv", [None])[0] if len(infos) > 1 and infos[1].get("pv") else None
         prev_pv2_cp = (
             infos[1]["score"].pov(pov).score(mate_score=1000)
             if len(infos) > 1 and "score" in infos[1]
@@ -686,6 +694,10 @@ def fetch_and_store_games(
                 opp_api_acc,
                 (total_plies + 1) // 2,
                 g["pgn"],
+                db.normalize_dt(
+                    sessions.start_for(g["pgn"][:1500], datetime.fromtimestamp(g["end_time"], tz=timezone.utc)),
+                    backend=DB_BACKEND,
+                ),
             ))
 
         if batch_rows:
@@ -695,14 +707,15 @@ def fetch_and_store_games(
                     game_id, url, played_at, hour_of_day, day_of_week,
                     time_class, time_control, player_color, player_rating,
                     opponent_rating, result, termination, win_termination, eco_code,
-                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw
+                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw, started_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON DUPLICATE KEY UPDATE
                     api_accuracy = COALESCE(VALUES(api_accuracy), api_accuracy),
                     opp_api_accuracy = COALESCE(VALUES(opp_api_accuracy), opp_api_accuracy),
-                    win_termination = COALESCE(VALUES(win_termination), win_termination)
+                    win_termination = COALESCE(VALUES(win_termination), win_termination),
+                    started_at = COALESCE(started_at, VALUES(started_at))
                 """
                 if DB_BACKEND == "singlestore"
                 else """
@@ -710,14 +723,15 @@ def fetch_and_store_games(
                     game_id, url, played_at, hour_of_day, day_of_week,
                     time_class, time_control, player_color, player_rating,
                     opponent_rating, result, termination, win_termination, eco_code,
-                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw
+                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw, started_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON CONFLICT (game_id) DO UPDATE SET
                     api_accuracy = COALESCE(EXCLUDED.api_accuracy, games.api_accuracy),
                     opp_api_accuracy = COALESCE(EXCLUDED.opp_api_accuracy, games.opp_api_accuracy),
-                    win_termination = COALESCE(EXCLUDED.win_termination, games.win_termination)
+                    win_termination = COALESCE(EXCLUDED.win_termination, games.win_termination),
+                    started_at = COALESCE(games.started_at, EXCLUDED.started_at)
                 """
             )
             with conn.cursor() as cur:
@@ -760,29 +774,37 @@ def flush_results_batch(conn, results_batch: list[dict]):
         """
         INSERT INTO moves (
             game_id, ply, move_san, phase, eval_cp,
-            win_pct_drop, classification, time_spent_sec, is_player, clock_sec, alt_eval_cp
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            win_pct_drop, classification, time_spent_sec, is_player, clock_sec, alt_eval_cp,
+            best_move_san, best_line, alt_move_san
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE
             is_player = VALUES(is_player),
             eval_cp = VALUES(eval_cp),
             win_pct_drop = VALUES(win_pct_drop),
             classification = VALUES(classification),
             clock_sec = VALUES(clock_sec),
-            alt_eval_cp = VALUES(alt_eval_cp)
+            alt_eval_cp = VALUES(alt_eval_cp),
+            best_move_san = VALUES(best_move_san),
+            best_line = VALUES(best_line),
+            alt_move_san = VALUES(alt_move_san)
         """
         if DB_BACKEND == "singlestore"
         else """
         INSERT INTO moves (
             game_id, ply, move_san, phase, eval_cp,
-            win_pct_drop, classification, time_spent_sec, is_player, clock_sec, alt_eval_cp
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            win_pct_drop, classification, time_spent_sec, is_player, clock_sec, alt_eval_cp,
+            best_move_san, best_line, alt_move_san
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (game_id, ply) DO UPDATE SET
             is_player = EXCLUDED.is_player,
             eval_cp = EXCLUDED.eval_cp,
             win_pct_drop = EXCLUDED.win_pct_drop,
             classification = EXCLUDED.classification,
             clock_sec = EXCLUDED.clock_sec,
-            alt_eval_cp = EXCLUDED.alt_eval_cp
+            alt_eval_cp = EXCLUDED.alt_eval_cp,
+            best_move_san = EXCLUDED.best_move_san,
+            best_line = EXCLUDED.best_line,
+            alt_move_san = EXCLUDED.alt_move_san
         """
     )
 

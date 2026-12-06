@@ -34,6 +34,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+import chess
 import requests
 from dotenv import load_dotenv
 
@@ -58,7 +59,7 @@ GEMINI_DEEP_TIMEOUT_SECONDS = float(os.getenv("GEMINI_DEEP_TIMEOUT_SECONDS", "18
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 # Bump when prompts or schemas change so cached answers are regenerated.
-PROMPT_VERSION = "3"
+PROMPT_VERSION = "4"
 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
@@ -89,16 +90,17 @@ def status() -> dict:
 # ------------------------------------------------------------------------------
 # Gemini client
 # ------------------------------------------------------------------------------
-def _call_model(model: str, system: str, prompt: str, schema: dict, thinking: bool = True,
+def _call_model(model: str, system: str, prompt, schema: Optional[dict], thinking: bool = True,
                 timeout: float = GEMINI_TIMEOUT_SECONDS) -> dict:
+    """One Gemini request. `prompt` is a string (single turn) or a list of Gemini `contents`
+    (a conversation). With a schema the answer is parsed JSON; without, {"text": ...}."""
+    contents = prompt if isinstance(prompt, list) else [{"role": "user", "parts": [{"text": prompt}]}]
+    config = ({"responseMimeType": "application/json", "responseSchema": schema, "temperature": 0.4}
+              if schema else {"temperature": 0.6})
     body = {
         "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseSchema": schema,
-            "temperature": 0.4,
-        },
+        "contents": contents,
+        "generationConfig": config,
     }
     if thinking and GEMINI_THINKING_LEVEL:
         body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING_LEVEL}
@@ -125,6 +127,10 @@ def _call_model(model: str, system: str, prompt: str, schema: dict, thinking: bo
     # The answer can be split across several text parts (Gemini 4 models do this); thought
     # summaries, if any, are flagged and skipped.
     text = "".join(p["text"] for p in parts if p.get("text") and not p.get("thought")).strip()
+    if not schema:
+        if not text:
+            raise AIError(f"Gemini {model} returned an empty answer")
+        return {"text": text}
     if text.startswith("```"):
         text = text.strip("`").removeprefix("json").strip()
     try:
@@ -153,7 +159,7 @@ def _friendly(err: AIError) -> AIError:
 REQUEST_BUDGET_SECONDS = float(os.getenv("GEMINI_REQUEST_BUDGET_SECONDS", "270"))
 
 
-def _attempt(model: str, system: str, prompt: str, schema: dict, timeout: float,
+def _attempt(model: str, system: str, prompt, schema: Optional[dict], timeout: float,
              thinking: bool = True) -> dict:
     try:
         return _call_model(model, system, prompt, schema, thinking=thinking, timeout=timeout)
@@ -320,6 +326,9 @@ COACH_SYSTEM = (
     "All evaluations, move classifications and accuracy figures come from Stockfish and the "
     "app's analysis; treat them as ground truth. Do not invent concrete variations, piece "
     "placements or tactics that the data does not show, because you cannot calculate reliably. "
+    "Where the data gives Stockfish's better move and line for a position, you may quote them "
+    "and explain the idea behind them in general terms; never suggest a move or line that is "
+    "not given. "
     "Explain the patterns behind the numbers, refer to moves by number and SAN as given, and "
     "keep advice practical for a player at this rating. Statistics show correlation, not "
     "cause: for example, players think longer in harder positions, so more errors on long thinks "
@@ -344,6 +353,19 @@ GAME_SCHEMA = {
                     "move": {**_STR, "description": "Move number and SAN, e.g. '12. Nxc7+' or '18... Qe7'."},
                     "side": {"type": "STRING", "enum": ["you", "opponent"]},
                     "comment": {**_STR, "description": "1-2 sentences: what happened and why it mattered."},
+                    "better": {
+                        "type": "OBJECT",
+                        "description": (
+                            "Only when this move cost something and its MOVES line gives 'best': "
+                            "the engine's better move and line exactly as given, and the idea behind it."
+                        ),
+                        "properties": {
+                            "move": {**_STR, "description": "The 'best' (or 'alt') move exactly as given, SAN only."},
+                            "line": {**_STR, "description": "The given 'line' for it, unchanged (may be shortened)."},
+                            "idea": {**_STR, "description": "1 sentence: what the better move achieves or prevents."},
+                        },
+                        "required": ["move", "idea"],
+                    },
                 },
                 "required": ["ply", "move", "side", "comment"],
             },
@@ -390,6 +412,19 @@ FOCUS_BRIEFS = {
         "Review this player's time management: how they spend the clock by move number and move "
         "quality, whether thinking longer helps, how errors change with little time left, and "
         "concrete clock habits to adopt."
+    ),
+    "sessions": (
+        "Review this player's playing sessions (runs of games no more than 30 minutes apart; a "
+        "10-30 minute gap inside a session is a mini break). Judge results mainly by "
+        "vs_expected: score minus the rating-expected score, in percentage points, which "
+        "separates tiredness from tougher pairings. Look at how results, accuracy, errors and "
+        "move speed change with game number, time into the session and games since a break; "
+        "whether there is a point where fatigue sets in (fatigue is null when no clear drop was "
+        "found: say so rather than inventing one); how they play after wins and after losses "
+        "(tilt); whether mini breaks help; and short vs long sessions. Long sessions and play "
+        "after losses are partly a choice (people keep playing to win back rating), so phrase "
+        "those as patterns, not proof. Recommend concrete session habits: a game or time "
+        "limit, when to take a break, when to stop."
     ),
 }
 
@@ -455,6 +490,9 @@ def build_insights_prompt(focus: str, params: dict, insights: dict, time_data: O
         for fam in data.get("opening_families", []):
             if isinstance(fam.get("variants"), list):
                 fam["variants"] = fam["variants"][:5]
+    elif focus == "sessions":
+        data = {"summary": insights.get("summary"), "sessions": time_data}
+        data = _compact(data, list_limit=60)
     elif focus == "time":
         data = {"summary": insights.get("summary"), "time_management": time_data}
         data = _compact(data, list_limit=60)
@@ -478,6 +516,7 @@ def _game_block(game: dict, moves: list[dict]) -> str:
     """Game metadata plus one line per ply (Stockfish eval, class, drop, clock)."""
     you = game.get("player_color") or "white"
     lines = []
+    board = chess.Board()
     for m in moves:
         ply = int(m["ply"])
         mover = "you" if m.get("is_player") not in (False, 0) else "opp"
@@ -492,6 +531,22 @@ def _game_block(game: dict, moves: list[dict]) -> str:
             bits.append(f"think {float(m['time_spent_sec']):.1f}s")
         if m.get("clock_sec") is not None:
             bits.append(f"clock {float(m['clock_sec']):.0f}s")
+        if m.get("classification") in ("mistake", "miss", "blunder") and board is not None:
+            bits.append(f"fen_before {board.fen()}")
+        if board is not None:
+            try:
+                board.push_san(m.get("move_san") or "")
+            except ValueError:
+                board = None  # stop giving positions if the stored moves don't replay
+        best = m.get("best_move_san")
+        costly = (m.get("win_pct_drop") or 0) >= 1.0 or m.get("classification") in (
+            "good", "inaccuracy", "mistake", "miss", "blunder")
+        if best and best != m.get("move_san") and costly:
+            line = " ".join((m.get("best_line") or best).split()[:6])
+            bits.append(f"best {best} (line: {line})")
+            alt = m.get("alt_move_san")
+            if alt and alt not in (best, m.get("move_san")):
+                bits.append(f"alt {alt}")
         lines.append(" | ".join(bits))
 
     meta = {
@@ -514,8 +569,11 @@ def _game_block(game: dict, moves: list[dict]) -> str:
 MOVES_LEGEND = (
     "Each MOVES line is one ply. 'eval' is Stockfish's evaluation in pawns from YOUR point of "
     "view after the move (positive = you are better). 'drop' is the win-% the mover gave away. "
-    "'think' is seconds spent on the move and 'clock' the time left afterwards. Opening book "
-    "moves may have no classification."
+    "'think' is seconds spent on the move and 'clock' the time left afterwards. 'best' is "
+    "Stockfish's preferred move in the position before this move (when the move played "
+    "differed), with its main line; 'alt' is the engine's second choice. 'fen_before' (on "
+    "mistakes and blunders) is the exact position before the move: use it when describing where "
+    "pieces stand or what is attacked. Opening book moves may have no classification."
 )
 
 
@@ -588,6 +646,24 @@ def move_label(ply: int, san: str) -> str:
     return f"{num}. {san}" if ply % 2 == 1 else f"{num}... {san}"
 
 
+def _fix_better(better: Any, mv: dict) -> Optional[dict]:
+    """Keep a suggested better move only if it is the engine's (best or second choice) for
+    that position; the line always comes from the engine, never the model."""
+    best, alt, played = mv.get("best_move_san"), mv.get("alt_move_san"), mv.get("move_san")
+    if not best or best == played:
+        return None
+    engine_line = (mv.get("best_line") or best).split()
+    if not isinstance(better, dict):
+        return None
+    said = re.sub(r"^\d+\.+\s*", "", str(better.get("move") or "").strip())
+    if said == best:
+        return {"move": best, "line": engine_line, "idea": better.get("idea") or ""}
+    if alt and said == alt and alt != played:
+        return {"move": alt, "line": [alt], "idea": better.get("idea") or ""}
+    # The model named some other move: show the engine's move, without its idea text.
+    return {"move": best, "line": engine_line, "idea": ""}
+
+
 def fix_turning_points(result: dict, moves: list[dict]) -> dict:
     """Replace the model's move labels and sides with the real ones.
 
@@ -613,12 +689,166 @@ def fix_turning_points(result: dict, moves: list[dict]) -> dict:
         if not mv:
             continue
         p = int(mv["ply"])
-        fixed.append({
+        point = {
             **tp,
             "ply": p,
             "move": move_label(p, mv["move_san"]),
             "side": "you" if mv.get("is_player") not in (False, 0) else "opponent",
-        })
+        }
+        better = _fix_better(tp.get("better"), mv)
+        if better:
+            point["better"] = better
+        else:
+            point.pop("better", None)
+        fixed.append(point)
     fixed.sort(key=lambda t: t["ply"])
     result["turning_points"] = fixed
     return result
+
+
+# ------------------------------------------------------------------------------
+# Chat: an ongoing conversation about a set of games, kept in ai_chats
+# ------------------------------------------------------------------------------
+CHAT_MAX_GAMES = 20
+CHAT_HISTORY_MESSAGES = 40  # earlier messages are dropped from what Gemini sees
+
+CHAT_RULES = (
+    "You are now in a conversation with the player about the games below. Answer their "
+    "questions directly and conversationally, building on what has already been said. Keep "
+    "answers focused (usually 1-3 short paragraphs). Plain text: no markdown except simple "
+    "'- ' bullet lists. Refer to games as 'Game N' and to moves by number and SAN as given "
+    "(e.g. 'Game 2, 13... Bd5'). Only quote engine moves and lines that appear in the data "
+    "('best', 'line', 'alt'); if asked about a move or line that isn't there, say you can't "
+    "check it without the engine rather than guessing. If the player adds games, include them "
+    "in your answers from then on."
+)
+
+
+def ensure_chat_table(conn, backend: db.BackendType) -> None:
+    ts = "DATETIME(6)" if backend == "singlestore" else "TIMESTAMPTZ"
+    text = "LONGTEXT" if backend == "singlestore" else "TEXT"
+    extra = ", SHARD KEY (chat_id)" if backend == "singlestore" else ""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS ai_chats (
+                chat_id VARCHAR(36) NOT NULL,
+                title VARCHAR(255),
+                game_ids {text} NOT NULL,
+                seed {text},
+                messages {text} NOT NULL,
+                requested_by VARCHAR(255),
+                created_at {ts} NOT NULL,
+                updated_at {ts} NOT NULL,
+                PRIMARY KEY (chat_id){extra}
+            )
+            """
+        )
+    conn.commit()
+
+
+def chat_get(conn, chat_id: str) -> Optional[dict]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT chat_id, title, game_ids, seed, messages, requested_by, created_at, updated_at "
+            "FROM ai_chats WHERE chat_id = %s",
+            (chat_id,),
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+    if not isinstance(row, dict):
+        row = dict(zip(("chat_id", "title", "game_ids", "seed", "messages", "requested_by",
+                        "created_at", "updated_at"), row))
+    return {
+        **row,
+        "game_ids": json.loads(row["game_ids"]),
+        "seed": json.loads(row["seed"]) if row.get("seed") else None,
+        "messages": json.loads(row["messages"]),
+    }
+
+
+def chat_save(conn, backend: db.BackendType, chat: dict, is_new: bool) -> None:
+    now = db.normalize_dt(datetime.now(timezone.utc), backend=backend)
+    with conn.cursor() as cur:
+        if is_new:
+            cur.execute(
+                "INSERT INTO ai_chats (chat_id, title, game_ids, seed, messages, requested_by, "
+                "created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                (chat["chat_id"], chat.get("title"), json.dumps(chat["game_ids"]),
+                 json.dumps(chat["seed"]) if chat.get("seed") else None,
+                 json.dumps(chat["messages"]), chat.get("requested_by"), now, now),
+            )
+        else:
+            cur.execute(
+                "UPDATE ai_chats SET title = %s, game_ids = %s, messages = %s, updated_at = %s "
+                "WHERE chat_id = %s",
+                (chat.get("title"), json.dumps(chat["game_ids"]), json.dumps(chat["messages"]),
+                 now, chat["chat_id"]),
+            )
+    conn.commit()
+
+
+def chat_list(conn, requested_by: Optional[str], limit: int = 30) -> list[dict]:
+    where, params = ("WHERE requested_by = %s", [requested_by]) if requested_by else ("", [])
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT chat_id, title, game_ids, created_at, updated_at FROM ai_chats {where} "
+            f"ORDER BY updated_at DESC LIMIT {int(limit)}",
+            params,
+        )
+        rows = cur.fetchall()
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            r = dict(zip(("chat_id", "title", "game_ids", "created_at", "updated_at"), r))
+        out.append({**r, "games": len(json.loads(r["game_ids"]))})
+    return out
+
+
+def chat_delete(conn, chat_id: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM ai_chats WHERE chat_id = %s", (chat_id,))
+    conn.commit()
+
+
+def build_chat_system(items: list[tuple[dict, list[dict]]], seed: Optional[dict]) -> str:
+    blocks = [f"=== Game {i} ===\n{_game_block(game, moves)}" for i, (game, moves) in enumerate(items, 1)]
+    earlier = ""
+    if seed:
+        earlier = ("\n\nEARLIER REVIEW (already shown to the player; build on it, don't repeat "
+                   f"it):\n{json.dumps(seed, default=str, separators=(',', ':'))}")
+    return (f"{COACH_SYSTEM}\n\n{CHAT_RULES}\n\n{MOVES_LEGEND}\n\nGAMES:\n" + "\n\n".join(blocks)
+            + earlier)
+
+
+def build_chat_contents(messages: list[dict]) -> list[dict]:
+    """Stored messages -> Gemini contents. Notes (e.g. "Game 6 added") are folded into the
+    next user turn so the model sees them in order; turns must alternate user/model."""
+    contents, pending_notes = [], []
+    for m in messages[-CHAT_HISTORY_MESSAGES:]:
+        if m["role"] == "note":
+            pending_notes.append(m["text"])
+            continue
+        role = "model" if m["role"] == "model" else "user"
+        text = m["text"]
+        if role == "user" and pending_notes:
+            text = "".join(f"[{n}]\n" for n in pending_notes) + text
+            pending_notes = []
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"][0]["text"] += "\n\n" + text
+        else:
+            contents.append({"role": role, "parts": [{"text": text}]})
+    while contents and contents[0]["role"] != "user":
+        contents.pop(0)
+    return contents
+
+
+def chat_reply(system: str, contents: list[dict], deep: bool = False) -> tuple[str, str, Optional[str]]:
+    """(reply text, model, deep-fallback reason)."""
+    if deep:
+        result, model, reason = generate_deep(system, contents, None, per_attempt=120)
+    else:
+        result, model = generate(system, contents, None, per_attempt=40)
+        reason = None
+    return result["text"], model, reason

@@ -35,8 +35,10 @@ import {
 } from "lucide-react";
 import GameModal from "./GameModal";
 import TimeInsights from "./TimeInsights";
+import SessionInsights from "./SessionInsights";
 import { AICoach, useAIStatus, GeminiButton, DEEP_LABEL } from "./AICoach";
 import BatchReview, { BATCH_MAX } from "./BatchReview";
+import { ChatsModal } from "./AIChat";
 import OpeningFamiliesTable from "./OpeningFamiliesTable";
 import useChartHeight from "./useChartHeight";
 
@@ -263,6 +265,7 @@ export default function App() {
   // Games ticked for a combined Gemini review (kept across pages and filter changes).
   const [batchSel, setBatchSel] = useState([]);
   const [batchReview, setBatchReview] = useState(null); // { ids, deep }
+  const [chats, setChats] = useState(null); // null | { startWith: ids | null }
   const aiStatus = useAIStatus();
   const aiEnabled = Boolean(aiStatus?.enabled);
   const toggleBatch = (id) =>
@@ -2944,6 +2947,10 @@ export default function App() {
         <AICoach focus="time" filters={Object.fromEntries(buildQueryParams().entries())} />
         <TimeInsights queryString={buildQueryParams().toString()} onOpenGame={setSelectedGameId} />
 
+        {/* Sessions & streaks: fatigue through a session, tilt after losses, mini breaks */}
+        <AICoach focus="sessions" filters={Object.fromEntries(buildQueryParams().entries())} />
+        <SessionInsights queryString={buildQueryParams().toString()} onOpenGame={setSelectedGameId} />
+
         {/* Row 6: Game Explorer & Drilldown Table */}
         <ChartCard title={`Games Explorer (${gamesList.total} matching games)`}>
           <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
@@ -3033,6 +3040,12 @@ export default function App() {
                     </button>
                   )}
                   <button
+                    onClick={() => setChats({ startWith: batchSel })}
+                    className="text-violet-300/80 hover:text-violet-100 px-2 py-1.5 cursor-pointer"
+                  >
+                    Chat about these
+                  </button>
+                  <button
                     onClick={() => setBatchSel([])}
                     className="text-slate-500 hover:text-slate-300 px-2 py-1.5 cursor-pointer"
                   >
@@ -3040,6 +3053,12 @@ export default function App() {
                   </button>
                 </>
               )}
+              <button
+                onClick={() => setChats({ startWith: null })}
+                className="ml-auto text-slate-400 hover:text-violet-200 px-2 py-1.5 cursor-pointer"
+              >
+                Saved Gemini chats
+              </button>
             </div>
           )}
 
@@ -3286,6 +3305,14 @@ export default function App() {
           </div>
         </ChartCard>
       </div>
+
+      {chats && (
+        <ChatsModal
+          startWith={chats.startWith}
+          onClose={() => setChats(null)}
+          onOpenGame={setSelectedGameId}
+        />
+      )}
 
       {batchReview && (
         <BatchReview

@@ -25,7 +25,8 @@ The app does not receive your Google password, contacts, files or any other Goog
   downloaded from Chess.com's public API, plus engine analysis of those games.
 - **Run history:** when an administrator starts a sync or analysis task, their email
   address is recorded alongside that task so the run history shows who started it.
-- **AI reviews:** saved Gemini reviews, with the email of the person who requested each one.
+- **AI reviews and chats:** saved Gemini reviews and chat conversations (including the
+  messages typed into a chat), with the email of the person who requested or started each one.
 
 No other information about people who view the dashboard is stored by the app.
 
@@ -46,9 +47,11 @@ There is no advertising, no third-party analytics and no tracking.
   button, the moves, engine evaluations and statistics for that game or view are sent to
   Google to generate the commentary. No names, usernames or email addresses are included.
   The app uses Gemini's free tier, under which Google's terms allow it to use prompts and
-  responses to improve its products, and human reviewers may read them. Generated reviews
-  are stored in the database (with the email of the person who asked) so they can be shown
-  again without another request.
+  responses to improve its products, and human reviewers may read them. In a Gemini chat,
+  the messages you type are sent too (with the games' data and the conversation so far), so
+  don't type anything personal into a chat. Generated reviews and chats are stored in the
+  database (with the email of the person who asked) so they can be shown again or carried
+  on later; chats can be deleted from the "Saved Gemini chats" list.
 
 Information is not sold, rented or shared with anyone else.
 

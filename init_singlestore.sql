@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS games (
     total_moves INT,
     pgn_raw LONGTEXT,
     analyzed BOOLEAN DEFAULT FALSE,
+    started_at DATETIME(6),          -- from the PGN header; played_at is the end time
     PRIMARY KEY (game_id),
     SHARD KEY (game_id),
     SORT KEY (played_at DESC, time_class, player_color)
@@ -67,6 +68,9 @@ CREATE TABLE IF NOT EXISTS moves (
     is_player BOOLEAN DEFAULT TRUE,
     clock_sec FLOAT,          -- clock remaining after the move (from [%clk])
     alt_eval_cp INT,          -- second-best engine line before the move (player POV)
+    best_move_san VARCHAR(16),  -- engine's top move in the position before this ply
+    best_line VARCHAR(255),     -- its principal variation (space-separated SAN)
+    alt_move_san VARCHAR(16),   -- engine's second choice
     PRIMARY KEY (game_id, ply),
     SHARD KEY (game_id),
     SORT KEY (game_id, ply)

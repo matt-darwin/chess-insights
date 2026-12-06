@@ -18,8 +18,11 @@ import {
   ExternalLink,
   Copy,
   Check,
+  Cpu,
+  Undo2,
 } from "lucide-react";
 import { GameAIReview, GeminiButton, useAIStatus } from "./AICoach";
+import { AIChat } from "./AIChat";
 
 /**
  * Symmetric Chess.com Neo-inspired SVG Piece Set.
@@ -146,6 +149,52 @@ function formatPlyPairLabel(ply) {
   return ply % 2 === 1 ? `${moveNum}.` : `${moveNum}...`;
 }
 
+/** What the engine preferred over the move just played, with its line. */
+function EngineAlternative({ line, loading, playedSan, costly, onShowLine, inLine }) {
+  if (loading && !line) {
+    return <p className="text-[11px] text-slate-500">Finding the engine's alternatives…</p>;
+  }
+  if (!line) return null;
+  if (line.best && line.best !== playedSan && !costly) {
+    return (
+      <p className="text-[11px] text-slate-500">
+        The engine's first choice was <span className="font-mono">{line.best}</span>, but this move was about as good.
+      </p>
+    );
+  }
+  if (!line.best || line.best === playedSan) {
+    return (
+      <p className="text-[11px] text-slate-500">
+        {line.best ? "This was the engine's top choice." : "No clearly better move here."}
+      </p>
+    );
+  }
+  return (
+    <div className="bg-sky-500/10 border border-sky-500/30 rounded-md px-2 py-1.5 space-y-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-sky-100">
+          Best was <b className="font-mono">{line.best}</b>
+          {line.alt && line.alt !== playedSan && (
+            <span className="text-slate-400">
+              {" "}
+              (or <span className="font-mono">{line.alt}</span>)
+            </span>
+          )}
+        </span>
+        {line.line && !inLine && (
+          <button
+            onClick={onShowLine}
+            className="flex items-center gap-1 text-[11px] text-sky-300 hover:text-white cursor-pointer"
+          >
+            <Cpu className="w-3 h-3" /> Show line
+          </button>
+        )}
+      </div>
+      {line.line && <p className="font-mono text-[10.5px] text-slate-400 leading-snug">{line.line}</p>}
+    </div>
+  );
+}
+
 export default function GameModal({
   gameId,
   onClose,
@@ -153,12 +202,19 @@ export default function GameModal({
   highlightMoveSan = "",
   initialPly = null,
   aiReview = null, // a review already in hand (from a batch review): show it straight away
+  initialLine = null, // SAN moves to play through from initialPly (an engine line)
 }) {
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(true);
   const [plyIndex, setPlyIndex] = useState(0);
   const [copiedPgn, setCopiedPgn] = useState(false);
   const [showAI, setShowAI] = useState(Boolean(aiReview));
+  const [chatSeed, setChatSeed] = useState(null); // the review a chat follows on from
+  const chatRef = useRef(null);
+  useEffect(() => setChatSeed(null), [gameId]);
+  useEffect(() => {
+    if (chatSeed) chatRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [chatSeed]);
   const scrollToAI = useRef(false);
   const aiStatus = useAIStatus();
   const modalRef = useRef(null);
@@ -197,23 +253,79 @@ export default function GameModal({
       .finally(() => setLoading(false));
   }, [gameId, highlightMoveNum, highlightMoveSan, initialPly]);
 
-  const { positions, sanHistory } = useMemo(() => {
-    if (!detail?.game?.pgn_raw) return { positions: [], sanHistory: [] };
+  const { positions, sanHistory, fens } = useMemo(() => {
+    if (!detail?.game?.pgn_raw) return { positions: [], sanHistory: [], fens: [] };
     const chess = new Chess();
     try {
       chess.loadPgn(detail.game.pgn_raw);
     } catch {
-      return { positions: [new Chess().board()], sanHistory: [] };
+      return { positions: [new Chess().board()], sanHistory: [], fens: [new Chess().fen()] };
     }
     const history = chess.history({ verbose: true });
     const replay = new Chess();
     const boards = [replay.board()];
+    const fenList = [replay.fen()];
     for (const m of history) {
       replay.move(m);
       boards.push(replay.board());
+      fenList.push(replay.fen());
     }
-    return { positions: boards, sanHistory: history };
+    return { positions: boards, sanHistory: history, fens: fenList };
   }, [detail]);
+
+  // Engine lines: best move / line / second choice for the position before each ply.
+  const [engineLines, setEngineLines] = useState({ loading: false, byPly: {} });
+  useEffect(() => {
+    if (!detail?.game?.analyzed || detail.game.game_id !== gameId) return;
+    let alive = true;
+    setEngineLines({ loading: true, byPly: {} });
+    fetch(`/api/games/${encodeURIComponent(gameId)}/lines`)
+      .then((r) => (r.ok ? r.json() : { lines: [] }))
+      .then((d) => {
+        if (!alive) return;
+        const byPly = {};
+        for (const l of d.lines || []) byPly[l.ply] = l;
+        setEngineLines({ loading: false, byPly });
+      })
+      .catch(() => alive && setEngineLines({ loading: false, byPly: {} }));
+    return () => {
+      alive = false;
+    };
+  }, [detail, gameId]);
+
+  // Variation mode: the board plays through the engine's line instead of the game.
+  const [variation, setVariation] = useState(null); // { ply, sans, idx }
+  useEffect(() => setVariation(null), [gameId]);
+  // Leaving the move (move list, graph, scrubber) leaves the line too.
+  useEffect(() => setVariation((v) => (v && v.ply !== plyIndex ? null : v)), [plyIndex]);
+  const variationFrames = useMemo(() => {
+    if (!variation) return null;
+    const c = new Chess(fens[variation.ply - 1]);
+    const frames = [{ board: c.board(), move: null }];
+    for (const san of variation.sans) {
+      let mv;
+      try {
+        mv = c.move(san);
+      } catch {
+        break;
+      }
+      if (!mv) break;
+      frames.push({ board: c.board(), move: mv, san: mv.san });
+    }
+    return frames;
+  }, [variation, fens]);
+  // Opened from a review's "Show line": start in the line once the game has loaded.
+  useEffect(() => {
+    if (initialLine?.length && initialPly && fens.length > initialPly) {
+      setPlyIndex(initialPly);
+      setVariation({ ply: initialPly, sans: initialLine, idx: 1 });
+    }
+  }, [initialLine, initialPly, fens.length]);
+  const showLine = (ply, sans) => {
+    if (!sans?.length || !fens[ply - 1]) return;
+    setPlyIndex(ply);
+    setVariation({ ply, sans, idx: 1 });
+  };
 
   const movePairs = useMemo(() => {
     const pairs = [];
@@ -231,6 +343,13 @@ export default function GameModal({
 
   useEffect(() => {
     const handleKey = (e) => {
+      if (variationFrames) {
+        if (e.key === "Escape") setVariation(null);
+        if (e.key === "ArrowLeft") setVariation((v) => v && { ...v, idx: Math.max(0, v.idx - 1) });
+        if (e.key === "ArrowRight")
+          setVariation((v) => v && { ...v, idx: Math.min(variationFrames.length - 1, v.idx + 1) });
+        return;
+      }
       if (e.key === "Escape") onClose();
       if (e.key === "ArrowLeft") setPlyIndex((p) => Math.max(0, p - 1));
       if (e.key === "ArrowRight")
@@ -238,7 +357,7 @@ export default function GameModal({
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [positions.length, onClose]);
+  }, [positions.length, onClose, variationFrames]);
 
   if (!gameId) return null;
 
@@ -267,10 +386,34 @@ export default function GameModal({
     });
   }, [detail, sanHistory]);
 
-  const currentBoard = positions[plyIndex] || new Chess().board();
+  const varFrame = variationFrames ? variationFrames[Math.min(variation.idx, variationFrames.length - 1)] : null;
+  const currentBoard = varFrame ? varFrame.board : positions[plyIndex] || new Chess().board();
   const flipped = game?.player_color === "black";
-  const lastMove = plyIndex > 0 ? sanHistory[plyIndex - 1] : null;
+  const lastMove = varFrame ? varFrame.move : plyIndex > 0 ? sanHistory[plyIndex - 1] : null;
   const activeMoveAnalysis = analyzedMovesMap[plyIndex];
+  // The engine's preferred move for the move just played (when it differs), drawn as an arrow.
+  const activeLine = plyIndex > 0 ? engineLines.byPly[plyIndex] : null;
+  const playedSan = plyIndex > 0 ? sanHistory[plyIndex - 1]?.san : null;
+  // Moves that cost under 1% were as good as the engine's choice: no arrow for those.
+  const moveCost = activeMoveAnalysis?.win_pct_drop ?? 0;
+  const costlyMove = moveCost >= 1 || ["good", "inaccuracy", "mistake", "miss", "blunder"].includes(
+    activeMoveAnalysis?.classification
+  );
+  const betterMove = useMemo(() => {
+    if (!costlyMove || !activeLine?.best || activeLine.best === playedSan || !fens[plyIndex - 1]) return null;
+    try {
+      return new Chess(fens[plyIndex - 1]).move(activeLine.best);
+    } catch {
+      return null;
+    }
+  }, [activeLine, playedSan, fens, plyIndex, costlyMove]);
+  const squareCentre = (sq) => {
+    const file = sq.charCodeAt(0) - 97;
+    const rank = Number(sq[1]) - 1;
+    const col = flipped ? 7 - file : file;
+    const row = flipped ? rank : 7 - rank;
+    return { x: col + 0.5, y: row + 0.5 };
+  };
 
   const displayRows = flipped ? [...currentBoard].reverse() : currentBoard;
 
@@ -516,7 +659,71 @@ export default function GameModal({
             <div className="grid grid-cols-1 lg:grid-cols-12 short:grid-cols-12 gap-6 short:gap-3">
               {/* Left: Fixed-Grid Chessboard + Controls */}
               <div className="lg:col-span-5 short:col-span-5 flex flex-col items-center space-y-3">
-                <div className="w-full max-w-[360px] short:max-w-[calc(100dvh-7.5rem)] aspect-square grid grid-cols-8 grid-rows-8 border-2 border-slate-700 rounded-lg overflow-hidden shadow-lg select-none">
+                {variationFrames && (
+                  <div className="w-full max-w-[360px] short:max-w-[calc(100dvh-7.5rem)] bg-sky-500/10 border border-sky-500/40 rounded-lg px-2.5 py-1.5 text-xs text-sky-100 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1 font-semibold">
+                        <Cpu className="w-3.5 h-3.5 text-sky-300" /> Engine line instead of{" "}
+                        {formatPlyPairLabel(variation.ply)} {sanHistory[variation.ply - 1]?.san}
+                      </span>
+                      <button
+                        onClick={() => setVariation(null)}
+                        className="flex items-center gap-1 text-sky-300 hover:text-white cursor-pointer"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" /> Back to game
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-x-1 font-mono">
+                      {variationFrames.slice(1).map((f, i) => {
+                        const ply = variation.ply + i;
+                        const prefix = ply % 2 === 1 ? `${Math.ceil(ply / 2)}.` : i === 0 ? `${Math.ceil(ply / 2)}...` : "";
+                        return (
+                          <button
+                            key={i}
+                            onClick={() => setVariation((v) => ({ ...v, idx: i + 1 }))}
+                            className={`px-1 rounded cursor-pointer ${
+                              variation.idx === i + 1 ? "bg-sky-500/40 text-white" : "hover:bg-sky-500/20"
+                            }`}
+                          >
+                            {prefix}
+                            {f.san}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <div className="relative w-full max-w-[360px] short:max-w-[calc(100dvh-7.5rem)] aspect-square">
+                {!varFrame && betterMove && (
+                  <svg viewBox="0 0 8 8" className="absolute inset-0 w-full h-full z-10 pointer-events-none">
+                    <defs>
+                      <marker id="best-arrow" markerWidth="3" markerHeight="3" refX="1.6" refY="1.5" orient="auto">
+                        <path d="M0,0 L3,1.5 L0,3 z" fill="#38bdf8" />
+                      </marker>
+                    </defs>
+                    {(() => {
+                      const a = squareCentre(betterMove.from);
+                      const b = squareCentre(betterMove.to);
+                      const dx = b.x - a.x;
+                      const dy = b.y - a.y;
+                      const len = Math.hypot(dx, dy) || 1;
+                      return (
+                        <line
+                          x1={a.x}
+                          y1={a.y}
+                          x2={b.x - (dx / len) * 0.35}
+                          y2={b.y - (dy / len) * 0.35}
+                          stroke="#38bdf8"
+                          strokeOpacity="0.8"
+                          strokeWidth="0.16"
+                          strokeLinecap="round"
+                          markerEnd="url(#best-arrow)"
+                        />
+                      );
+                    })()}
+                  </svg>
+                )}
+                <div className={`w-full h-full grid grid-cols-8 grid-rows-8 border-2 rounded-lg overflow-hidden shadow-lg select-none ${varFrame ? "border-sky-500/70" : "border-slate-700"}`}>
                   {displayRows.map((row, rIdx) => {
                     const actualRank = flipped ? rIdx : 7 - rIdx;
                     const displayCols = flipped ? [...row].reverse() : row;
@@ -548,8 +755,34 @@ export default function GameModal({
                     });
                   })}
                 </div>
+                </div>
 
                 {/* Scrubber Controls */}
+                {variationFrames ? (
+                  <div className="flex items-center gap-2 bg-sky-900/40 border border-sky-500/30 px-3 py-1.5 rounded-lg">
+                    <button
+                      onClick={() => setVariation((v) => ({ ...v, idx: Math.max(0, v.idx - 1) }))}
+                      disabled={variation.idx === 0}
+                      className="p-1.5 hover:bg-slate-700 rounded disabled:opacity-30 cursor-pointer"
+                      title="Back along the line (Left Arrow)"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <span className="text-xs font-mono text-sky-100 px-2">
+                      Line move {variation.idx}/{variationFrames.length - 1}
+                    </span>
+                    <button
+                      onClick={() =>
+                        setVariation((v) => ({ ...v, idx: Math.min(variationFrames.length - 1, v.idx + 1) }))
+                      }
+                      disabled={variation.idx >= variationFrames.length - 1}
+                      className="p-1.5 hover:bg-slate-700 rounded disabled:opacity-30 cursor-pointer"
+                      title="Forward along the line (Right Arrow)"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                ) : (
                 <div className="flex items-center gap-2 bg-slate-800 px-3 py-1.5 rounded-lg">
                   <button
                     onClick={() => setPlyIndex(0)}
@@ -594,6 +827,7 @@ export default function GameModal({
                     <ChevronLast className="w-4 h-4" />
                   </button>
                 </div>
+                )}
 
                 {/* Accuracy Comparison, Move Quality Tallies & Active Move Callout */}
                 <div className="w-full max-w-[360px] short:max-w-none bg-slate-800/70 border border-slate-700/70 rounded-lg p-3 text-xs space-y-2">
@@ -719,6 +953,16 @@ export default function GameModal({
                       </span>
                     )}
                   </div>
+                  {plyIndex > 0 && game.analyzed && (
+                    <EngineAlternative
+                      line={activeLine}
+                      loading={engineLines.loading}
+                      playedSan={playedSan}
+                      costly={costlyMove}
+                      onShowLine={() => showLine(plyIndex, activeLine?.line?.split(" "))}
+                      inLine={Boolean(variationFrames)}
+                    />
+                  )}
                 </div>
               </div>
 
@@ -833,7 +1077,21 @@ export default function GameModal({
 
             {showAI && (
               <div ref={aiRef} className="scroll-mt-2">
-                <GameAIReview gameId={gameId} onJumpToPly={jumpToPly} initial={aiReview} />
+                <GameAIReview
+                  gameId={gameId}
+                  onJumpToPly={jumpToPly}
+                  onShowLine={(ply, sans) => {
+                    showLine(ply, sans);
+                    modalRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                  }}
+                  initial={aiReview}
+                  onDiscuss={chatSeed ? null : (r) => setChatSeed({ kind: "game review", ...r })}
+                />
+                {chatSeed && (
+                  <div ref={chatRef} className="scroll-mt-2 mt-4">
+                    <AIChat gameIds={[gameId]} seed={chatSeed} />
+                  </div>
+                )}
               </div>
             )}
           </>

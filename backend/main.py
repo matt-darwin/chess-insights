@@ -5,6 +5,8 @@ import math
 import os
 import re
 import threading
+import time
+import uuid
 from typing import Optional
 import chess
 import chess.pgn
@@ -17,7 +19,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from dotenv import load_dotenv
 
 try:
-    from . import ai, auth, brilliance, db, jobs
+    from . import ai, auth, brilliance, db, jobs, lines, sessions
     from .brilliance import compute_pgn_sacrifice_plies, is_brilliant_sacrifice_move
 except ImportError:
     import ai
@@ -25,6 +27,8 @@ except ImportError:
     import brilliance
     import db
     import jobs
+    import lines
+    import sessions
     from brilliance import compute_pgn_sacrifice_plies, is_brilliant_sacrifice_move
 
 load_dotenv()
@@ -415,6 +419,13 @@ def on_startup():
                 jobs.ensure_runs_table(conn, DB_BACKEND)
         except Exception as e:
             print(f"sync_runs table check warning: {e}")
+        # One-off fill of the derived games.started_at column (from each PGN's header) for
+        # games stored before it existed; new games get it at sync time. Cheap when done.
+        try:
+            with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+                sessions.backfill_started_at(conn, DB_BACKEND)
+        except Exception as e:
+            print(f"started_at backfill warning: {e}")
 
     threading.Thread(target=_init_schema, daemon=True).start()
 
@@ -2373,6 +2384,72 @@ BLUNDER_SORTS = {
 }
 
 
+def _game_scope(**kw) -> dict:
+    """Dashboard filters -> game-level WHERE (same parameters as time_filter_scope)."""
+    where_sql, params = build_filters(
+        kw["time_class"], kw["color"], kw["days"], kw["start_date"], kw["end_date"], kw["eco_code"],
+        kw["opening_family"], kw["opening_name"], kw["my_acc_bucket"], kw["opp_acc_bucket"],
+        kw["acc_diff_bucket"], kw["loss_cause"], kw["win_cause"], kw["win_termination"],
+        kw["game_flow"], kw["move_bucket"], kw["accuracy_scale"], kw["mistake_move_num"],
+        kw["mistake_move_san"], kw["mistake_classification"], kw["end_phase"], kw["endgame_entry"],
+        kw["opp_rating_bucket"], termination=kw["termination"],
+    )
+    window_sql, window_params = build_filters(None, None, kw["days"], kw["start_date"], kw["end_date"])
+    return {
+        "where_sql": where_sql, "params": list(params),
+        "window_sql": window_sql, "window_params": list(window_params),
+        "accuracy_scale": kw["accuracy_scale"],
+        "gms_join": f" LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id" if "gms." in where_sql else "",
+    }
+
+
+_game_scope.__signature__ = inspect.signature(time_filter_scope).replace(return_annotation=dict)
+
+
+@app.get("/api/sessions")
+def get_session_insights(scope: dict = Depends(_game_scope)):
+    """Playing sessions (games no more than 30 min apart) and how play changes through them.
+
+    Sessions are built from every non-daily game in the date window, whatever the other
+    filters; the statistics count only the games matching all the dashboard filters.
+    """
+    lichess = (scope["accuracy_scale"] or "").lower() == "lichess"
+    acc_sql = ("COALESCE(g.computed_accuracy, g.api_accuracy)" if lichess
+               else "COALESCE(g.api_accuracy, g.caps_accuracy, ms.caps_acc)")
+    caps = "GREATEST(0.0, LEAST(100.0, 101.5 * EXP(-0.068 * GREATEST(0.0, COALESCE(m.win_pct_drop, 0.0))) - 1.5))"
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn, conn.cursor() as cur:
+        db.execute(cur, f"""
+            SELECT g.game_id, g.started_at, g.played_at, g.result, g.time_class,
+                   g.player_rating, g.opponent_rating, g.opening_name, g.analyzed,
+                   {acc_sql} AS accuracy, ms.blunders, ms.errors, ms.avg_move_sec
+            FROM games g
+            LEFT JOIN (
+                SELECT m.game_id,
+                       SUM(CASE WHEN m.is_player = TRUE AND m.classification = 'blunder' THEN 1 ELSE 0 END) AS blunders,
+                       SUM(CASE WHEN m.is_player = TRUE AND m.classification IN ('mistake', 'miss', 'blunder')
+                                THEN 1 ELSE 0 END) AS errors,
+                       AVG(CASE WHEN m.is_player = TRUE THEN m.time_spent_sec END) AS avg_move_sec,
+                       AVG(CASE WHEN m.is_player = TRUE AND m.ply > 8 THEN {caps} END) AS caps_acc
+                FROM moves m JOIN games g ON g.game_id = m.game_id
+                WHERE {scope["window_sql"]} AND g.time_class <> 'daily'
+                GROUP BY m.game_id
+            ) ms ON ms.game_id = g.game_id
+            WHERE {scope["window_sql"]} AND g.time_class <> 'daily'
+        """, scope["window_params"] + scope["window_params"])
+        games = [
+            {**r, "accuracy": _num(r["accuracy"]), "avg_move_sec": _num(r["avg_move_sec"]),
+             "blunders": int(r["blunders"] or 0), "errors": int(r["errors"] or 0),
+             "analyzed": bool(r["analyzed"])}
+            for r in cur.fetchall()
+        ]
+        db.execute(cur, f"""
+            SELECT g.game_id FROM games g{scope["gms_join"]}
+            WHERE ({scope["where_sql"]}) AND g.time_class <> 'daily'
+        """, scope["params"])
+        counted = {r["game_id"] for r in cur.fetchall()}
+    return sessions.analyse(games, counted)
+
+
 @app.get("/api/time-insights/blunders")
 def list_blunders_by_time(
     scope: dict = Depends(time_filter_scope),
@@ -2579,6 +2656,36 @@ def list_games(
     return {"total": total, "games": games}
 
 
+@app.get("/api/games/{game_id}/lines")
+def get_game_lines(game_id: str):
+    """Engine best move, line and second choice for each ply (position before the move).
+
+    Games analysed before these were stored get them computed now (a few seconds, once).
+    """
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        try:
+            filled = lines.ensure_lines(conn, DB_BACKEND, game_id)
+        except Exception as e:  # engine trouble shouldn't break the replay
+            print(f"Engine lines for {game_id} failed: {e}")
+            filled = 0
+        with conn.cursor() as cur:
+            db.execute(cur, """
+                SELECT ply, best_move_san, best_line, alt_move_san
+                FROM moves WHERE game_id = %s ORDER BY ply
+            """, [game_id])
+            rows = cur.fetchall()
+    return {
+        "game_id": game_id,
+        "computed": filled,
+        "engine": bool(lines.stockfish_path()),
+        "lines": [
+            {"ply": int(r["ply"]), "best": r["best_move_san"] or None,
+             "line": r["best_line"] or None, "alt": r["alt_move_san"] or None}
+            for r in rows
+        ],
+    }
+
+
 @app.get("/api/games/{game_id}")
 def get_game_detail(game_id: str):
     diff_expr = ACC_DIFF_EXPR
@@ -2643,7 +2750,10 @@ def get_game_detail(game_id: str):
                     {db.sql_round('win_pct_drop', 1, backend=DB_BACKEND)} AS win_pct_drop,
                     classification,
                     {db.sql_round('time_spent_sec', 1, backend=DB_BACKEND)} AS time_spent_sec,
-                    is_player
+                    is_player,
+                    best_move_san,
+                    best_line,
+                    alt_move_san
                 FROM moves
                 WHERE game_id = %s
                 ORDER BY ply ASC
@@ -2793,8 +2903,13 @@ def ai_status(request: Request, x_admin_token: Optional[str] = Header(None)):
     return st
 
 
-def _load_game_for_ai(conn, game_id: str) -> tuple[dict, list[dict]]:
-    """Game detail plus per-move clock times, as the AI prompts need them."""
+def _load_game_for_ai(conn, game_id: str, with_lines: bool = True) -> tuple[dict, list[dict]]:
+    """Game detail plus per-move clock times and engine lines, as the AI prompts need them."""
+    if with_lines:
+        try:
+            lines.ensure_lines(conn, DB_BACKEND, game_id)
+        except Exception as e:  # the review still works without the engine's alternatives
+            print(f"Engine lines for {game_id} failed: {e}")
     detail = get_game_detail(game_id)
     game, moves = detail["game"], detail["moves"]
     with conn.cursor() as cur:
@@ -2812,6 +2927,7 @@ class AIBatchRequest(BaseModel):
 
 
 AI_BATCH_MAX_GAMES = 10
+AI_BATCH_LINES_SECONDS = 60
 
 
 # Registered before /api/ai/games/{game_id} so "batch" is not taken for a game id.
@@ -2830,9 +2946,12 @@ def ai_review_games_batch(req: AIBatchRequest, request: Request, x_admin_token: 
 
     with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
         items, skipped = [], []
+        # Engine lines for older games take a few seconds each; cap the total so Gemini
+        # still has most of the request's time budget.
+        lines_until = time.monotonic() + AI_BATCH_LINES_SECONDS
         for gid in ids:
             try:
-                game, moves = _load_game_for_ai(conn, gid)
+                game, moves = _load_game_for_ai(conn, gid, with_lines=time.monotonic() < lines_until)
             except HTTPException:
                 skipped.append({"game_id": gid, "reason": "not found"})
                 continue
@@ -2867,26 +2986,190 @@ def ai_review_games_batch(req: AIBatchRequest, request: Request, x_admin_token: 
                              single, request.state.user_email)
 
     resp = _ai_response(out)
-    resp["games_meta"] = [
-        {
-            "game_id": str(g["game_id"]),
-            "url": g.get("url"),
-            "played_at": g["played_at"].isoformat() if hasattr(g.get("played_at"), "isoformat") else g.get("played_at"),
-            "time_class": g.get("time_class"),
-            "player_color": g.get("player_color"),
-            "player_rating": g.get("player_rating"),
-            "opponent_rating": g.get("opponent_rating"),
-            "result": g.get("result"),
-            "termination": g.get("win_termination") if g.get("result") == "win" else g.get("termination"),
-            "opening_name": g.get("opening_name"),
-            "eco_code": g.get("eco_code"),
-            "accuracy": g.get("chesscom_accuracy"),
-            "opp_accuracy": g.get("opp_chesscom_accuracy"),
-        }
-        for g, _ in items
-    ]
+    resp["games_meta"] = [_game_meta(g) for g, _ in items]
     resp["skipped"] = skipped
     return resp
+
+
+def _game_meta(g: dict) -> dict:
+    """The few game facts the AI panels show next to a review."""
+    return {
+        "game_id": str(g["game_id"]),
+        "url": g.get("url"),
+        "played_at": g["played_at"].isoformat() if hasattr(g.get("played_at"), "isoformat") else g.get("played_at"),
+        "time_class": g.get("time_class"),
+        "player_color": g.get("player_color"),
+        "player_rating": g.get("player_rating"),
+        "opponent_rating": g.get("opponent_rating"),
+        "result": g.get("result"),
+        "termination": g.get("win_termination") if g.get("result") == "win" else g.get("termination"),
+        "opening_name": g.get("opening_name"),
+        "eco_code": g.get("eco_code"),
+        "accuracy": g.get("chesscom_accuracy"),
+        "opp_accuracy": g.get("opp_chesscom_accuracy"),
+    }
+
+
+# ------------------------------------------------------------------------------
+# AI chat: a conversation about a set of games (context kept server-side in ai_chats)
+# ------------------------------------------------------------------------------
+class AIChatRequest(BaseModel):
+    chat_id: Optional[str] = None
+    message: str = ""
+    game_ids: list[str] = []       # games for a new chat
+    add_game_ids: list[str] = []   # games to add to the discussion
+    seed: Optional[dict] = None    # an earlier review the chat follows on from (new chats)
+    deep: bool = False
+
+
+_chat_table_ready = False
+
+
+def _chat_conn_ready(conn) -> None:
+    global _chat_table_ready
+    if not _chat_table_ready:
+        ai.ensure_chat_table(conn, DB_BACKEND)
+        _chat_table_ready = True
+
+
+def _chat_payload(chat: dict, items: list[tuple[dict, list[dict]]], skipped: list | None = None) -> dict:
+    return {
+        "chat_id": chat["chat_id"],
+        "title": chat.get("title"),
+        "games": [_game_meta(g) for g, _ in items],
+        "messages": chat["messages"],
+        "has_seed": bool(chat.get("seed")),
+        "skipped": skipped or [],
+    }
+
+
+def _short_date(g: dict) -> str:
+    d = g.get("played_at")
+    return d.strftime("%-d %b") if hasattr(d, "strftime") else str(d or "")[:10]
+
+
+@app.post("/api/ai/chat")
+def ai_chat(req: AIChatRequest, request: Request, x_admin_token: Optional[str] = Header(None)):
+    """Send a message (and/or add games) to a Gemini chat about games; starts a chat when no
+    chat_id is given. The whole conversation and the games' data go to Gemini each turn."""
+    _require_admin(request, x_admin_token, "use the AI coach")
+    if not ai.enabled():
+        raise HTTPException(status_code=503, detail="Gemini is not configured (set GEMINI_API_KEY)")
+    message = (req.message or "").strip()[:4000]
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        _chat_conn_ready(conn)
+        is_new = not req.chat_id
+        if is_new:
+            chat = {"chat_id": str(uuid.uuid4()), "title": None, "game_ids": [], "messages": [],
+                    "seed": req.seed, "requested_by": request.state.user_email}
+            wanted = list(req.game_ids) + list(req.add_game_ids)
+        else:
+            chat = ai.chat_get(conn, req.chat_id)
+            if not chat:
+                raise HTTPException(status_code=404, detail="Chat not found")
+            wanted = list(req.add_game_ids)
+        new_ids = [g for g in dict.fromkeys(str(x).strip() for x in wanted if str(x).strip())
+                   if g not in chat["game_ids"]]
+        if is_new and not new_ids:
+            raise HTTPException(status_code=400, detail="Pick at least one game to discuss")
+        if len(chat["game_ids"]) + len(new_ids) > ai.CHAT_MAX_GAMES:
+            raise HTTPException(status_code=400,
+                                detail=f"A chat can cover at most {ai.CHAT_MAX_GAMES} games")
+
+        items, skipped = [], []
+        for gid in chat["game_ids"]:
+            try:
+                items.append(_load_game_for_ai(conn, gid, with_lines=False))
+            except HTTPException:
+                pass
+        lines_until = time.monotonic() + AI_BATCH_LINES_SECONDS
+        added = []
+        for gid in new_ids:
+            try:
+                game, moves = _load_game_for_ai(conn, gid, with_lines=time.monotonic() < lines_until)
+            except HTTPException:
+                skipped.append({"game_id": gid, "reason": "not found"})
+                continue
+            if not game.get("analyzed") or not moves:
+                skipped.append({"game_id": gid, "reason": "not analysed by Stockfish yet"})
+                continue
+            items.append((game, moves))
+            added.append(game)
+        if is_new and not items:
+            raise HTTPException(status_code=400, detail="None of those games has been analysed yet")
+
+        messages = list(chat["messages"])
+        if added and not is_new:
+            n0 = len(chat["game_ids"])
+            for i, g in enumerate(added, 1):
+                messages.append({
+                    "role": "note",
+                    "text": (f"Game {n0 + i} added: {_short_date(g)}, {g.get('result')} as "
+                             f"{g.get('player_color')}, {g.get('opening_name') or 'unknown opening'}"),
+                    "at": datetime.now(timezone.utc).isoformat(),
+                })
+        chat["game_ids"] = chat["game_ids"] + [str(g["game_id"]) for g in added]
+
+        if message:
+            messages.append({"role": "user", "text": message, "at": datetime.now(timezone.utc).isoformat()})
+            system = ai.build_chat_system(items, chat.get("seed"))
+            try:
+                t0 = time.monotonic()
+                text, model, reason = ai.chat_reply(system, ai.build_chat_contents(messages), deep=req.deep)
+            except ai.AIError as exc:
+                _raise_ai(exc)  # nothing saved, so the message can simply be sent again
+            messages.append({
+                "role": "model", "text": text, "model": model, "deep": req.deep,
+                "deep_fallback_reason": reason, "seconds": round(time.monotonic() - t0, 1),
+                "at": datetime.now(timezone.utc).isoformat(),
+            })
+        chat["messages"] = messages
+        if not chat.get("title"):
+            first = next((m["text"] for m in messages if m["role"] == "user"), None)
+            chat["title"] = (first[:77] + "…" if first and len(first) > 80 else first) or f"{len(items)} games"
+        if message or added or is_new:
+            ai.chat_save(conn, DB_BACKEND, chat, is_new)
+    return _chat_payload(chat, items, skipped)
+
+
+@app.get("/api/ai/chats")
+def ai_chat_list(request: Request, x_admin_token: Optional[str] = Header(None)):
+    _require_admin(request, x_admin_token, "use the AI coach")
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        _chat_conn_ready(conn)
+        chats = ai.chat_list(conn, request.state.user_email)
+    for c in chats:
+        for k in ("created_at", "updated_at"):
+            if hasattr(c.get(k), "isoformat"):
+                c[k] = c[k].isoformat()
+        c.pop("game_ids", None)
+    return {"chats": chats}
+
+
+@app.get("/api/ai/chats/{chat_id}")
+def ai_chat_get(chat_id: str, request: Request, x_admin_token: Optional[str] = Header(None)):
+    _require_admin(request, x_admin_token, "use the AI coach")
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        _chat_conn_ready(conn)
+        chat = ai.chat_get(conn, chat_id)
+        if not chat:
+            raise HTTPException(status_code=404, detail="Chat not found")
+        items = []
+        for gid in chat["game_ids"]:
+            try:
+                items.append((get_game_detail(gid)["game"], []))
+            except HTTPException:
+                pass
+    return _chat_payload(chat, items)
+
+
+@app.delete("/api/ai/chats/{chat_id}")
+def ai_chat_delete(chat_id: str, request: Request, x_admin_token: Optional[str] = Header(None)):
+    _require_admin(request, x_admin_token, "use the AI coach")
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        _chat_conn_ready(conn)
+        ai.chat_delete(conn, chat_id)
+    return {"deleted": chat_id}
 
 
 @app.post("/api/ai/games/{game_id}")
@@ -2930,6 +3213,10 @@ def ai_insights(req: AIInsightsRequest, request: Request, x_admin_token: Optiona
     if req.focus == "time":
         scope = _call_endpoint(time_filter_scope, params)
         time_data = _call_endpoint(get_time_insights, params, scope=scope)
+    elif req.focus == "sessions":
+        scope = _call_endpoint(_game_scope, params)
+        time_data = _call_endpoint(get_session_insights, params, scope=scope)
+        time_data.pop("recent_sessions", None)  # per-game detail; the aggregates are what matter
     prompt = ai.build_insights_prompt(req.focus, params, insights, time_data)
     with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
         try:
