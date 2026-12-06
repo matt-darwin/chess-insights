@@ -31,7 +31,7 @@ import logging
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import chess
@@ -46,12 +46,21 @@ except ImportError:  # flat layout inside the API container
 load_dotenv()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
-GEMINI_FALLBACK_MODELS = [
-    m.strip()
-    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-flash-latest,gemini-flash-lite-latest").split(",")
-    if m.strip() and m.strip() != GEMINI_MODEL
-]
+# Free tier: the Flash models allow ~20 requests a day each, the Flash Lite models ~500.
+# Reviews use the best Flash model and fall back down the list; chat (one request per
+# message) uses Flash Lite.
+
+
+def _models(env: str, default: str, exclude: str = "") -> list[str]:
+    return [m.strip() for m in os.getenv(env, default).split(",") if m.strip() and m.strip() != exclude]
+
+
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
+GEMINI_FALLBACK_MODELS = _models(
+    "GEMINI_FALLBACK_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite", GEMINI_MODEL)
+GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+GEMINI_CHAT_FALLBACK_MODELS = _models(
+    "GEMINI_CHAT_FALLBACK_MODELS", "gemini-3.1-flash-lite", GEMINI_CHAT_MODEL)
 GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower()
 GEMINI_TIMEOUT_SECONDS = float(os.getenv("GEMINI_TIMEOUT_SECONDS", "60"))
 GEMINI_DEEP_MODEL = os.getenv("GEMINI_DEEP_MODEL", "gemini-4-hydrogen").strip()
@@ -83,6 +92,8 @@ def status() -> dict:
         "provider": "Google Gemini",
         "model": GEMINI_MODEL if enabled() else None,
         "fallback_models": GEMINI_FALLBACK_MODELS if enabled() else [],
+        "chat_model": GEMINI_CHAT_MODEL if enabled() else None,
+        "exhausted_models": sorted(m for m in list(_exhausted_until) if quota_exhausted(m)),
         "deep_model": (GEMINI_DEEP_MODEL or None) if enabled() else None,
     }
 
@@ -112,8 +123,14 @@ def _call_model(model: str, system: str, prompt, schema: Optional[dict], thinkin
     )
     if resp.status_code != 200:
         try:
-            detail = resp.json().get("error", {}).get("message", "")
-        except ValueError:
+            err = resp.json().get("error", {})
+            detail = err.get("message", "")
+            # 429s name the exhausted quota (e.g. "...RequestsPerDay...") only in the details.
+            quota_ids = [v.get("quotaId", "") for d in err.get("details") or [] if isinstance(d, dict)
+                         for v in d.get("violations") or [] if isinstance(v, dict)]
+            if any(quota_ids):
+                detail += f" [quota: {', '.join(q for q in quota_ids if q)}]"
+        except (ValueError, AttributeError):
             detail = resp.text[:300]
         if resp.status_code == 400 and thinking and "thinking" in detail.lower():
             return _call_model(model, system, prompt, schema, thinking=False, timeout=timeout)  # no levels
@@ -169,21 +186,59 @@ def _attempt(model: str, system: str, prompt, schema: Optional[dict], timeout: f
         raise AIError(f"Could not reach Gemini: {exc}", 502)
 
 
-def generate(system: str, prompt: str, schema: dict, per_attempt: Optional[float] = None,
-             deadline: Optional[float] = None) -> tuple[dict, str]:
-    """Run the prompt on the main model (one quick retry on "high demand"), then on each
-    fallback model, until one answers or the deadline (monotonic time) passes."""
+# ------------------------------------------------------------------------------
+# Daily quotas: once a model says its free daily quota is used up, skip it until the
+# quota resets (midnight Pacific time) instead of spending time and requests on it.
+# ------------------------------------------------------------------------------
+_exhausted_until: dict[str, datetime] = {}
+
+
+def _next_quota_reset(now: Optional[datetime] = None) -> datetime:
+    now = now or datetime.now(timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+        pacific = ZoneInfo("America/Los_Angeles")
+    except Exception:  # no tz database: Pacific standard time is close enough
+        pacific = timezone(timedelta(hours=-8))
+    local = now.astimezone(pacific)
+    midnight = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(timezone.utc)
+
+
+def _is_daily_quota(err: "AIError") -> bool:
+    text = str(err).lower().replace(" ", "")
+    return err.status_code == 429 and ("perday" in text or "daily" in text)
+
+
+def _note_failure(model: str, err: "AIError") -> None:
+    if _is_daily_quota(err):
+        _exhausted_until[model] = _next_quota_reset()
+        log.warning("Gemini %s has used its daily free quota; skipping it until %s", model,
+                    _exhausted_until[model].isoformat())
+
+
+def quota_exhausted(model: str) -> bool:
+    until = _exhausted_until.get(model)
+    if until and datetime.now(timezone.utc) < until:
+        return True
+    _exhausted_until.pop(model, None)
+    return False
+
+
+def generate(system: str, prompt, schema: Optional[dict], per_attempt: Optional[float] = None,
+             deadline: Optional[float] = None, models: Optional[list[str]] = None) -> tuple[dict, str]:
+    """Try each model in turn (main, then fallbacks) until one answers or the deadline
+    (monotonic time) passes. Models whose daily quota is used up are skipped."""
     if not enabled():
         raise AIError("Gemini is not configured (set GEMINI_API_KEY)", 503)
     per_attempt = per_attempt or GEMINI_TIMEOUT_SECONDS
     deadline = deadline or time.monotonic() + REQUEST_BUDGET_SECONDS
-    attempts = [GEMINI_MODEL, GEMINI_MODEL] + GEMINI_FALLBACK_MODELS
+    attempts = models or [GEMINI_MODEL] + GEMINI_FALLBACK_MODELS
     last_error: Optional[AIError] = None
-    for i, model in enumerate(attempts):
-        if i == 1:
-            if not last_error or last_error.status_code not in (500, 502, 503):
-                continue
-            time.sleep(2)
+    for model in attempts:
+        if quota_exhausted(model):
+            last_error = last_error or AIError(f"Gemini {model} daily quota used up", 429)
+            continue
         remaining = deadline - time.monotonic()
         if remaining < 10:
             break
@@ -191,6 +246,7 @@ def generate(system: str, prompt: str, schema: dict, per_attempt: Optional[float
             return _attempt(model, system, prompt, schema, min(per_attempt, remaining)), model
         except AIError as exc:
             last_error = exc
+            _note_failure(model, exc)
             log.warning("Gemini %s failed (HTTP %s); %s", model, exc.status_code,
                         "trying next model" if exc.status_code in RETRYABLE_STATUS else "giving up")
             if exc.status_code not in RETRYABLE_STATUS:
@@ -198,28 +254,35 @@ def generate(system: str, prompt: str, schema: dict, per_attempt: Optional[float
     raise _friendly(last_error or AIError("Gemini didn't answer in time", 504))
 
 
-def generate_deep(system: str, prompt: str, schema: dict, per_attempt: Optional[float] = None
-                  ) -> tuple[dict, str, Optional[str]]:
+def generate_deep(system: str, prompt, schema: Optional[dict], per_attempt: Optional[float] = None,
+                  fallback_models: Optional[list[str]] = None) -> tuple[dict, str, Optional[str]]:
     """One attempt on the deep model with its own thinking, then the usual chain with
     whatever time is left. Returns (result, model, fallback_reason)."""
     if not enabled() or not GEMINI_DEEP_MODEL:
         raise AIError("Deep review is not configured (set GEMINI_DEEP_MODEL)", 503)
     deadline = time.monotonic() + REQUEST_BUDGET_SECONDS
     deep_timeout = min(GEMINI_DEEP_TIMEOUT_SECONDS, REQUEST_BUDGET_SECONDS - 60)
+    if quota_exhausted(GEMINI_DEEP_MODEL):
+        result, model = generate(system, prompt, schema, per_attempt=per_attempt, deadline=deadline,
+                                 models=fallback_models)
+        return result, model, "has used today's free quota"
     try:
         return _attempt(GEMINI_DEEP_MODEL, system, prompt, schema, deep_timeout,
                         thinking=False), GEMINI_DEEP_MODEL, None
     except AIError as exc:
+        _note_failure(GEMINI_DEEP_MODEL, exc)
         if exc.status_code not in RETRYABLE_STATUS:
             raise _friendly(exc)
         reason = (
             "was busy (high demand)" if exc.status_code in (500, 503)
+            else "has used today's free quota" if _is_daily_quota(exc)
             else "hit the free-tier limit" if exc.status_code == 429
             else f"didn't answer within {deep_timeout:.0f}s" if exc.status_code == 504
             else "couldn't be reached"
         )
     log.warning("Deep model %s %s; falling back", GEMINI_DEEP_MODEL, reason)
-    result, model = generate(system, prompt, schema, per_attempt=per_attempt, deadline=deadline)
+    result, model = generate(system, prompt, schema, per_attempt=per_attempt, deadline=deadline,
+                             models=fallback_models)
     return result, model, reason
 
 
@@ -846,9 +909,11 @@ def build_chat_contents(messages: list[dict]) -> list[dict]:
 
 def chat_reply(system: str, contents: list[dict], deep: bool = False) -> tuple[str, str, Optional[str]]:
     """(reply text, model, deep-fallback reason)."""
+    chat_models = [GEMINI_CHAT_MODEL] + GEMINI_CHAT_FALLBACK_MODELS
     if deep:
-        result, model, reason = generate_deep(system, contents, None, per_attempt=120)
+        result, model, reason = generate_deep(system, contents, None, per_attempt=120,
+                                              fallback_models=chat_models)
     else:
-        result, model = generate(system, contents, None, per_attempt=40)
+        result, model = generate(system, contents, None, per_attempt=40, models=chat_models)
         reason = None
     return result["text"], model, reason

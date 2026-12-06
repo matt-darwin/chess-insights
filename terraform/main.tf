@@ -361,6 +361,16 @@ resource "google_cloud_run_v2_service" "app" {
       }
 
       env {
+        name  = "GEMINI_CHAT_MODEL"
+        value = var.gemini_chat_model
+      }
+
+      env {
+        name  = "GEMINI_CHAT_FALLBACK_MODELS"
+        value = var.gemini_chat_fallback_models
+      }
+
+      env {
         name  = "GEMINI_DEEP_MODEL"
         value = var.gemini_deep_model
       }

@@ -366,7 +366,9 @@ With a `GEMINI_API_KEY` set, **Review with Gemini** buttons appear for admins (`
 
 ![Chatting with Gemini about a game](docs/screenshots/ai-chat.png)
 
-**Deep review** asks a larger model (Gemini 4 Hydrogen by default) for a more thorough answer. It is slower and often busy on the free tier, so it is only used when you click it. If it doesn't answer within 3 minutes, Gemini 3.5 Flash answers instead and the review says so.
+**Deep review** asks a larger model (Gemini 4 Hydrogen by default) for a more thorough answer. It is slower and often busy on the free tier, so it is only used when you click it. If it doesn't answer within 3 minutes, the normal models answer instead and the review says so.
+
+**Free-tier quotas.** The Flash models allow about 20 requests a day each and the Flash Lite models about 500. Reviews start with Gemini 3.6 Flash and move down the fallback list; chat (one request per message) uses Gemini 3.5 Flash Lite. When a model reports that its daily quota is used up, it is skipped until the quota resets at midnight Pacific time.
 
 Answers are saved in the database: asking again for the same game, or the same filters before new games arrive, returns instantly without using quota. **Regenerate** asks Gemini again. The free tier has per-minute and daily request limits; if one is hit, the app says so. AI commentary can be wrong; the engine numbers are the source of truth.
 
@@ -434,8 +436,10 @@ Set in `.env` (or the file passed with `--env-file`). On Google Cloud, Terraform
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `GEMINI_API_KEY` | *(unset)* | Google Gemini API key. Without it the AI buttons are hidden. On Google Cloud, `deploy.sh` stores it in Secret Manager. |
-| `GEMINI_MODEL` | `gemini-3.5-flash` | Main model. |
-| `GEMINI_FALLBACK_MODELS` | `gemini-flash-latest,gemini-flash-lite-latest` | Tried in order when the main model is overloaded or times out (free-tier models often return "high demand" errors). |
+| `GEMINI_MODEL` | `gemini-3.6-flash` | Main model for reviews and insights. |
+| `GEMINI_FALLBACK_MODELS` | `gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite` | Tried in order when the main model is overloaded, times out or has used its daily quota. |
+| `GEMINI_CHAT_MODEL` | `gemini-3.5-flash-lite` | Model for chat replies. |
+| `GEMINI_CHAT_FALLBACK_MODELS` | `gemini-3.1-flash-lite` | Tried when the chat model fails. |
 | `GEMINI_THINKING_LEVEL` | `low` | Gemini thinking level; `low` keeps answers to a few seconds. Empty lets the model decide. |
 | `GEMINI_TIMEOUT_SECONDS` | `60` | Per-model request timeout. |
 | `GEMINI_DEEP_MODEL` | `gemini-4-hydrogen` | Model for the on-request **Deep review**. Empty hides the option. |

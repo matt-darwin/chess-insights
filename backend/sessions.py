@@ -180,12 +180,17 @@ def _group(games: list[dict], key, labels: list[tuple]) -> list[dict]:
         k = key(g)
         if k in buckets:
             buckets[k].append(g)
-    return [_bucket_stats(label, buckets[k], i) for i, (k, label) in enumerate(labels)]
+    return [{**_bucket_stats(label, buckets[k], i), "key": k} for i, (k, label) in enumerate(labels)]
 
 
 # Game number in the session: 1-10 one by one, then wider groups for long sessions.
-POSITION_LABELS = [(i, f"Game {i}") for i in range(1, 11)] + [
-    (11, "Games 11–15"), (16, "Games 16–20"), (21, "Games 21–30"), (31, "Game 31+")]
+def ordinal(n: int) -> str:
+    return f"{n}{'th' if 11 <= n % 100 <= 13 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+# Game number within the session (labels are ordinals: "3rd" = the 3rd game of a session).
+POSITION_LABELS = [(i, ordinal(i)) for i in range(1, 11)] + [
+    (11, "11th–15th"), (16, "16th–20th"), (21, "21st–30th"), (31, "31st+")]
 
 
 def _position_key(p: int) -> int:
@@ -292,15 +297,15 @@ def analyse(all_games: list[dict], counted_ids: Optional[set] = None, recent: in
     counted = [g for g in flat if counted_ids is None or g["game_id"] in counted_ids]
 
     by_position = _group(counted, lambda g: _position_key(g["position"]), POSITION_LABELS)
-    since_labels = [(i, f"{i}") for i in range(1, SINCE_BREAK_CAP)] + [(SINCE_BREAK_CAP, f"{SINCE_BREAK_CAP}+")]
+    since_labels = [(i, ordinal(i)) for i in range(1, SINCE_BREAK_CAP)] + [
+        (SINCE_BREAK_CAP, f"{ordinal(SINCE_BREAK_CAP)}+")]
     by_since_break = _group(counted, lambda g: min(g["since_break"], SINCE_BREAK_CAP), since_labels)
     by_elapsed = _group(counted, _elapsed_key, ELAPSED_BUCKETS)
     by_previous = _group(counted, _prev_key, PREV_LABELS)
     by_gap = _group(
         [g for g in counted if g["position"] > 1],
         lambda g: "break" if g["mini_break"] else "straight",
-        [("straight", f"Straight on (under {MINI_BREAK_MIN} min)"),
-         ("break", f"After a mini break ({MINI_BREAK_MIN}–{SESSION_GAP_MIN} min)")],
+        [("straight", "Straight on"), ("break", "After a mini break")],
     )
 
     lengths = [len(s) for s in sessions]
@@ -309,7 +314,7 @@ def analyse(all_games: list[dict], counted_ids: Optional[set] = None, recent: in
         [dict(g, _len=len(s)) for s in sessions for g in s
          if counted_ids is None or g["game_id"] in counted_ids],
         lambda g: "short" if g["_len"] <= 3 else "medium" if g["_len"] <= 7 else "long",
-        [("short", "Sessions of 1–3 games"), ("medium", "4–7 games"), ("long", "8+ games")],
+        [("short", "1–3 game sessions"), ("medium", "4–7 game sessions"), ("long", "8+ game sessions")],
     )
 
     def game_row(g):

@@ -205,13 +205,25 @@ variable "gemini_api_key" {
 variable "gemini_model" {
   description = "Gemini model for the AI coach"
   type        = string
-  default     = "gemini-3.5-flash"
+  default     = "gemini-3.6-flash"
 }
 
 variable "gemini_fallback_models" {
   description = "Comma-separated Gemini models tried in order when the main model is overloaded"
   type        = string
-  default     = "gemini-flash-latest,gemini-flash-lite-latest"
+  default     = "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+}
+
+variable "gemini_chat_model" {
+  description = "Gemini model for chat (one request per message, so a Flash Lite model with a bigger daily quota)"
+  type        = string
+  default     = "gemini-3.5-flash-lite"
+}
+
+variable "gemini_chat_fallback_models" {
+  description = "Comma-separated Gemini models tried in order when the chat model fails"
+  type        = string
+  default     = "gemini-3.1-flash-lite"
 }
 
 variable "gemini_deep_model" {
