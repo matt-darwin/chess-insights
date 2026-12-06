@@ -17,6 +17,10 @@ import useChartHeight from "./useChartHeight";
 const TOOLTIP_STYLE = { backgroundColor: "#0f172a", borderColor: "#334155" };
 const GOOD = "#10b981";
 const BAD = "#f43f5e";
+// Result colours, matching the squares in Recent sessions.
+const WIN = "#10b981";
+const DRAW = "#94a3b8";
+const LOSS = "#f43f5e";
 const ACC = "#38bdf8";
 
 const RESULT_CHIP = {
@@ -25,11 +29,91 @@ const RESULT_CHIP = {
   draw: "bg-slate-400/70 border-slate-200/50",
 };
 
+// `title` turns a bucket label into a plain-English heading for the tooltip.
 const VIEWS = {
-  position: { label: "Game number", key: "by_position", fatigue: "by_position" },
-  elapsed: { label: "Time into session", key: "by_elapsed", fatigue: "by_elapsed" },
-  since_break: { label: "Games since a break", key: "by_since_break" },
+  position: {
+    label: "Game number",
+    key: "by_position",
+    fatigue: "by_position",
+    axis: "Game number within the session",
+    title: (l) => `The ${l} game of a session`,
+  },
+  elapsed: {
+    label: "Time into session",
+    key: "by_elapsed",
+    fatigue: "by_elapsed",
+    axis: "Time since the session's first game started",
+    title: (l) => `Games started ${l} into a session`,
+  },
+  since_break: {
+    label: "Games since a break",
+    key: "by_since_break",
+    axis: "Games in a row since the session started or the last mini break",
+    title: (l) => `The ${l} game in a row without a break`,
+  },
 };
+
+// The run of results before the game, drawn as result squares (like Recent sessions).
+const PREVIOUS_SQUARES = {
+  first: [],
+  after_win: ["win"],
+  after_2wins: ["win", "win"],
+  after_draw: ["draw"],
+  after_loss: ["loss"],
+  after_2losses: ["loss", "loss"],
+};
+const PREVIOUS_TEXT = {
+  first: "Start",
+  after_win: "Win",
+  after_2wins: "2+ wins",
+  after_draw: "Draw",
+  after_loss: "Loss",
+  after_2losses: "2+ losses",
+};
+const RESULT_FILL = { win: WIN, draw: DRAW, loss: LOSS };
+
+function StreakTick({ x, y, payload }) {
+  const squares = PREVIOUS_SQUARES[payload.value] || [];
+  const size = 9;
+  const gap = 3;
+  const width = squares.length * size + Math.max(0, squares.length - 1) * gap;
+  return (
+    <g transform={`translate(${x},${y + 4})`}>
+      {squares.map((r, i) => (
+        <rect
+          key={i}
+          x={-width / 2 + i * (size + gap)}
+          y={0}
+          width={size}
+          height={size}
+          rx={1.5}
+          fill={RESULT_FILL[r]}
+          fillOpacity={0.85}
+        />
+      ))}
+      <text x={0} y={squares.length ? 22 : 10} textAnchor="middle" fill="#94a3b8" fontSize={10}>
+        {PREVIOUS_TEXT[payload.value]}
+      </text>
+    </g>
+  );
+}
+
+function ResultSquares({ b }) {
+  const draw = Math.max(0, 100 - (b.win_pct || 0) - (b.loss_pct || 0));
+  const item = (fill, text) => (
+    <span className="inline-flex items-center gap-1">
+      <span className="inline-block w-2.5 h-2.5 rounded-sm" style={{ background: fill }} />
+      {text}
+    </span>
+  );
+  return (
+    <p className="flex items-center gap-2.5 text-slate-300">
+      {item(WIN, `${b.win_pct}% won`)}
+      {item(DRAW, `${draw.toFixed(1)}% drawn`)}
+      {item(LOSS, `${b.loss_pct}% lost`)}
+    </p>
+  );
+}
 
 function fmtSigned(v, unit = "") {
   if (v === null || v === undefined) return "—";
@@ -72,22 +156,21 @@ function Stat({ icon, label, value, sub }) {
   );
 }
 
-function BucketTooltip({ active, payload, minSample }) {
+function BucketTooltip({ active, payload, minSample, title }) {
   if (!active || !payload?.length) return null;
   const b = payload[0].payload;
   return (
-    <div style={TOOLTIP_STYLE} className="border rounded-lg px-3 py-2 text-xs space-y-0.5 shadow-xl">
-      <p className="font-semibold text-slate-100">{b.label}</p>
+    <div style={TOOLTIP_STYLE} className="border rounded-lg px-3 py-2 text-xs space-y-0.5 shadow-xl max-w-xs">
+      <p className="font-semibold text-slate-100">{title ? title(b.label) : b.label}</p>
       <p className="text-slate-400">
-        {b.games} games{b.games < minSample ? " (too few to read much into)" : ""}
+        Based on {b.games.toLocaleString()} game{b.games === 1 ? "" : "s"}
+        {b.games < minSample ? " (too few to read much into)" : ""}
       </p>
       {b.games > 0 && (
         <>
+          <ResultSquares b={b} />
           <p className="text-slate-300">
             Score vs rating expectation: <b>{fmtSigned(b.vs_expected, " pts")}</b>
-          </p>
-          <p className="text-slate-300">
-            Won {b.win_pct}% · lost {b.loss_pct}%
           </p>
           {b.accuracy != null && <p className="text-slate-300">Accuracy {b.accuracy}</p>}
           {b.blunders_per_game != null && (
@@ -102,8 +185,26 @@ function BucketTooltip({ active, payload, minSample }) {
   );
 }
 
-/** Bars: score vs rating expectation (points). Line: accuracy. Thin samples are faded. */
-function BucketChart({ rows, minSample, height, showAccuracy = true, xKey = "label", angled = false }) {
+/**
+ * metric "expected": bars = score vs rating expectation (points).
+ * metric "results": stacked win / draw / loss % in the result colours.
+ * Line: accuracy. Buckets with too few games are faded.
+ */
+function BucketChart({
+  rows: rawRows,
+  minSample,
+  height,
+  metric = "expected",
+  showAccuracy = true,
+  xKey = "label",
+  angled = false,
+  tick = null,
+  title = null,
+}) {
+  const rows = rawRows.map((r) => ({
+    ...r,
+    draw_pct: r.games ? Math.max(0, Number((100 - (r.win_pct || 0) - (r.loss_pct || 0)).toFixed(1))) : null,
+  }));
   const accs = rows.map((r) => r.accuracy).filter((v) => v != null);
   const accMin = accs.length ? Math.floor(Math.min(...accs) - 2) : 0;
   const accMax = accs.length ? Math.ceil(Math.max(...accs) + 2) : 100;
@@ -113,13 +214,19 @@ function BucketChart({ rows, minSample, height, showAccuracy = true, xKey = "lab
         <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
         <XAxis
           dataKey={xKey}
-          tick={{ fill: "#94a3b8", fontSize: 10 }}
+          tick={tick || { fill: "#94a3b8", fontSize: 10 }}
           interval={0}
           angle={angled ? -30 : 0}
           textAnchor={angled ? "end" : "middle"}
-          height={angled ? 44 : 24}
+          height={tick ? 34 : angled ? 44 : 24}
         />
-        <YAxis yAxisId="l" tick={{ fill: "#94a3b8", fontSize: 10 }} unit="" />
+        <YAxis
+          yAxisId="l"
+          tick={{ fill: "#94a3b8", fontSize: 10 }}
+          domain={metric === "results" ? [0, 100] : ["auto", "auto"]}
+          unit={metric === "results" ? "%" : ""}
+          allowDecimals={false}
+        />
         {showAccuracy && (
           <YAxis
             yAxisId="r"
@@ -129,17 +236,34 @@ function BucketChart({ rows, minSample, height, showAccuracy = true, xKey = "lab
             width={32}
           />
         )}
-        <ReferenceLine yAxisId="l" y={0} stroke="#475569" />
-        <Tooltip content={<BucketTooltip minSample={minSample} />} cursor={{ fill: "#1e293b80" }} />
-        <Bar yAxisId="l" dataKey="vs_expected" name="Score vs expected" radius={[3, 3, 0, 0]}>
-          {rows.map((r, i) => (
-            <Cell
-              key={i}
-              fill={(r.vs_expected ?? 0) >= 0 ? GOOD : BAD}
-              fillOpacity={r.games >= minSample ? 0.85 : 0.3}
-            />
-          ))}
-        </Bar>
+        {metric === "expected" && <ReferenceLine yAxisId="l" y={0} stroke="#475569" />}
+        <Tooltip content={<BucketTooltip minSample={minSample} title={title} />} cursor={{ fill: "#1e293b80" }} />
+        {metric === "expected" ? (
+          <Bar yAxisId="l" dataKey="vs_expected" name="Score vs expected" radius={[3, 3, 0, 0]}>
+            {rows.map((r, i) => (
+              <Cell
+                key={i}
+                fill={(r.vs_expected ?? 0) >= 0 ? GOOD : BAD}
+                fillOpacity={r.games >= minSample ? 0.85 : 0.3}
+              />
+            ))}
+          </Bar>
+        ) : (
+          ["win_pct", "draw_pct", "loss_pct"].map((k, j) => (
+            <Bar
+              key={k}
+              yAxisId="l"
+              dataKey={k}
+              stackId="results"
+              fill={[WIN, DRAW, LOSS][j]}
+              radius={j === 2 ? [3, 3, 0, 0] : 0}
+            >
+              {rows.map((r, i) => (
+                <Cell key={i} fillOpacity={r.games >= minSample ? 0.85 : 0.3} />
+              ))}
+            </Bar>
+          ))
+        )}
         {showAccuracy && (
           <Line
             yAxisId="r"
@@ -162,8 +286,8 @@ function FatigueCallout({ data, view }) {
   if (!VIEWS[view].fatigue) {
     return (
       <p className="text-xs text-slate-400">
-        Counts games played back to back: a mini break ({data.rules.mini_break_min}–{data.rules.session_gap_min} min)
-        resets the count to 1.
+        Counts games played one after another: a mini break ({data.rules.mini_break_min}–
+        {data.rules.session_gap_min} min) starts the count again at 1st.
       </p>
     );
   }
@@ -172,8 +296,10 @@ function FatigueCallout({ data, view }) {
       <p className="flex items-start gap-2 text-xs text-rose-200 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5">
         <TrendingDown className="w-4 h-4 shrink-0 text-rose-400" />
         <span>
-          Results drop from <b>{f.label.toLowerCase()}</b> ({f.games} games): {f.drop} points below the start of your
-          sessions, against your opponents' ratings
+          Results drop from{" "}
+          <b>{view === "position" ? `the ${f.label} game of a session` : `${f.label} into a session`}</b> (based on{" "}
+          {f.games.toLocaleString()} games): {f.drop} points below the start of your sessions, against your
+          opponents' ratings
           {f.accuracy != null && f.baseline_accuracy != null
             ? `, with accuracy ${f.accuracy} vs ${f.baseline_accuracy}`
             : ""}
@@ -252,6 +378,7 @@ export default function SessionInsights({ queryString, onOpenGame }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [view, setView] = useState("position");
+  const [metric, setMetric] = useState("expected"); // "expected" | "results"
   const [showAllSessions, setShowAllSessions] = useState(false);
   const chartH = useChartHeight();
 
@@ -271,19 +398,41 @@ export default function SessionInsights({ queryString, onOpenGame }) {
 
   const s = data?.summary || {};
   const minSample = data?.rules?.min_sample ?? 20;
-  const viewRows = (data?.[VIEWS[view].key] || []).map((b) => ({
-    ...b,
-    short: b.label.replace(/^Games? /, "#"),
-  }));
+  const viewRows = data?.[VIEWS[view].key] || [];
+  const metricNote =
+    metric === "expected"
+      ? "Bars: score vs rating expectation (points; above zero = better than your ratings predict)."
+      : "Bars: share of games won (green), drawn (grey) and lost (red).";
   const sessionsShown = showAllSessions ? data?.recent_sessions || [] : (data?.recent_sessions || []).slice(0, 5);
 
   return (
     <section className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-100 flex items-center gap-2">
-          <Layers className="w-5 h-5 text-violet-400" />
-          Sessions &amp; Streaks
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold text-slate-100 flex items-center gap-2">
+            <Layers className="w-5 h-5 text-violet-400" />
+            Sessions &amp; Streaks
+          </h2>
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            Show
+            <div className="flex rounded-lg bg-slate-800/70 p-0.5">
+              {[
+                ["expected", "Score vs expected"],
+                ["results", "Wins, draws & losses"],
+              ].map(([k, l]) => (
+                <button
+                  key={k}
+                  onClick={() => setMetric(k)}
+                  className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                    metric === k ? "bg-slate-600 text-white" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {l}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
         <p className="text-xs text-slate-400">
           A session is a run of games with no more than {data?.rules?.session_gap_min ?? 30} minutes between one
           game ending and the next starting; a gap of {data?.rules?.mini_break_min ?? 10}–
@@ -331,7 +480,7 @@ export default function SessionInsights({ queryString, onOpenGame }) {
 
           <Card
             title="Performance through a session"
-            subtitle="Bars: score vs rating expectation (points; above zero = better than your ratings predict). Line: accuracy. Faded bars have too few games to read much into."
+            subtitle={`${metricNote} Line: accuracy. Faded bars have too few games to read much into.`}
             right={
               <div className="flex rounded-lg bg-slate-800/70 p-0.5 text-xs">
                 {Object.entries(VIEWS).map(([k, v]) => (
@@ -353,8 +502,10 @@ export default function SessionInsights({ queryString, onOpenGame }) {
                 rows={viewRows}
                 minSample={minSample}
                 height={chartH(260)}
-                xKey={view === "position" ? "short" : "label"}
+                metric={metric}
+                title={VIEWS[view].title}
               />
+              <p className="-mt-2 text-center text-[11px] text-slate-500">{VIEWS[view].axis}</p>
               <FatigueCallout data={data} view={view} />
             </div>
           </Card>
@@ -362,30 +513,32 @@ export default function SessionInsights({ queryString, onOpenGame }) {
           <div className="grid grid-cols-1 lg:grid-cols-2 short:grid-cols-2 gap-4 short:gap-3">
             <Card
               title="After wins and losses"
-              subtitle="How the next game in the same session goes, by how the last one(s) went"
+              subtitle="How your next game in the same session goes, by the result(s) just before it"
             >
               <BucketChart
                 rows={data.by_previous}
                 minSample={minSample}
                 height={chartH(240)}
-                angled
+                metric={metric}
+                xKey="key"
+                tick={<StreakTick />}
+                title={(l) => `${l} (next game in the session)`}
               />
             </Card>
             <Card title="Breaks and session length" subtitle="Playing straight on vs after a mini break, and short vs long sessions">
               <BucketChart
-                rows={[...data.by_gap, ...data.by_length].map((b) => ({
-                  ...b,
-                  short: b.label
-                    .replace("Straight on (under 10 min)", "Straight on")
-                    .replace(/After a mini break.*/, "After mini break")
-                    .replace("Sessions of 1–3 games", "1–3 game sessions")
-                    .replace(/^4–7 games$/, "4–7 game sessions")
-                    .replace(/^8\+ games$/, "8+ game sessions"),
-                }))}
-                xKey="short"
+                rows={[...data.by_gap, ...data.by_length]}
                 minSample={minSample}
                 height={chartH(240)}
+                metric={metric}
                 angled
+                title={(l) =>
+                  l === "Straight on"
+                    ? `Games started within ${data.rules.mini_break_min} min of the last one`
+                    : l === "After a mini break"
+                    ? `Games after a ${data.rules.mini_break_min}–${data.rules.session_gap_min} min break`
+                    : `Games in ${l}`
+                }
               />
             </Card>
           </div>
