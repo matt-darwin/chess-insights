@@ -51,7 +51,14 @@ export async function postJSON(url, body) {
   } catch {
     /* non-JSON error page */
   }
-  if (!res.ok) throw new Error(json?.detail || `Request failed (HTTP ${res.status})`);
+  if (!res.ok) {
+    if (!json?.detail && (res.status === 504 || res.status === 503)) {
+      throw new Error(
+        "Gemini didn't answer in time; it's busy right now. Try again in a few minutes, or with fewer games."
+      );
+    }
+    throw new Error(json?.detail || `Request failed (HTTP ${res.status})`);
+  }
   return json;
 }
 
@@ -123,9 +130,25 @@ export function deepThinking(deepModel) {
 }
 
 export function Thinking({ label }) {
+  // A running timer, so a long wait (Gemini busy, falling back to another model) doesn't
+  // look like a hang. Requests give up after about 4½ minutes.
+  const [secs, setSecs] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setSecs((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
   return (
-    <div className="flex items-center gap-2 text-sm text-slate-400 py-6 justify-center">
-      <Loader2 className="w-4 h-4 animate-spin text-violet-400" /> {label}
+    <div className="flex flex-col items-center gap-1 text-sm text-slate-400 py-6">
+      <span className="flex items-center gap-2">
+        <Loader2 className="w-4 h-4 animate-spin text-violet-400" /> {label}
+        <span className="font-mono text-xs text-slate-500">{clock}</span>
+      </span>
+      {secs >= 60 && (
+        <span className="text-xs text-slate-500">
+          Gemini is slow or busy right now; the app tries other models before giving up (at most about 4½ minutes).
+        </span>
+      )}
     </div>
   );
 }

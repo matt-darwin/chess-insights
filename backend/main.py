@@ -2927,7 +2927,7 @@ class AIBatchRequest(BaseModel):
 
 
 AI_BATCH_MAX_GAMES = 10
-AI_BATCH_LINES_SECONDS = 60
+AI_BATCH_LINES_SECONDS = 30
 
 
 # Registered before /api/ai/games/{game_id} so "batch" is not taken for a game id.
@@ -2967,7 +2967,7 @@ def ai_review_games_batch(req: AIBatchRequest, request: Request, x_admin_token: 
             out = ai.cached_generate(
                 conn, DB_BACKEND, "batch", ",".join(g["game_id"] for g, _ in items),
                 ai.COACH_SYSTEM, prompt, ai.BATCH_SCHEMA, req.refresh, request.state.user_email,
-                postprocess=lambda r: ai.fix_batch(r, items), deep=req.deep, per_attempt=180,
+                postprocess=lambda r: ai.fix_batch(r, items), deep=req.deep, per_attempt=100,
             )
         except ai.AIError as exc:
             _raise_ai(exc)
