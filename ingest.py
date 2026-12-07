@@ -623,6 +623,17 @@ def fetch_and_store_games(
     if username == "your_username":
         raise ValueError("Please set CHESS_USERNAME in your .env file before running.")
 
+    # One-off: games stored before the `rated` column existed get it from a full pass over
+    # the archives (metadata only, no engine work). Leftovers (games no longer in any
+    # archive) are then assumed rated, so this runs once.
+    with conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM games WHERE rated IS NULL")
+        row = cur.fetchone()
+    rated_missing = int((row[0] if not isinstance(row, dict) else list(row.values())[0]) or 0)
+    if rated_missing and (only_latest or archives_limit > 0):
+        only_latest, archives_limit = False, 0
+        report(f"Checking all archives once to mark rated/unrated on {rated_missing} older games...")
+
     archives_url = f"https://api.chess.com/pub/player/{username.lower()}/games/archives"
     resp = requests.get(archives_url, headers=HEADERS, timeout=15)
     resp.raise_for_status()
@@ -698,6 +709,7 @@ def fetch_and_store_games(
                     sessions.start_for(g["pgn"][:1500], datetime.fromtimestamp(g["end_time"], tz=timezone.utc)),
                     backend=DB_BACKEND,
                 ),
+                1 if g.get("rated", True) else 0,
             ))
 
         if batch_rows:
@@ -707,15 +719,16 @@ def fetch_and_store_games(
                     game_id, url, played_at, hour_of_day, day_of_week,
                     time_class, time_control, player_color, player_rating,
                     opponent_rating, result, termination, win_termination, eco_code,
-                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw, started_at
+                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw, started_at, rated
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON DUPLICATE KEY UPDATE
                     api_accuracy = COALESCE(VALUES(api_accuracy), api_accuracy),
                     opp_api_accuracy = COALESCE(VALUES(opp_api_accuracy), opp_api_accuracy),
                     win_termination = COALESCE(VALUES(win_termination), win_termination),
-                    started_at = COALESCE(started_at, VALUES(started_at))
+                    started_at = COALESCE(started_at, VALUES(started_at)),
+                    rated = VALUES(rated)
                 """
                 if DB_BACKEND == "singlestore"
                 else """
@@ -723,15 +736,16 @@ def fetch_and_store_games(
                     game_id, url, played_at, hour_of_day, day_of_week,
                     time_class, time_control, player_color, player_rating,
                     opponent_rating, result, termination, win_termination, eco_code,
-                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw, started_at
+                    opening_name, api_accuracy, opp_api_accuracy, total_moves, pgn_raw, started_at, rated
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON CONFLICT (game_id) DO UPDATE SET
                     api_accuracy = COALESCE(EXCLUDED.api_accuracy, games.api_accuracy),
                     opp_api_accuracy = COALESCE(EXCLUDED.opp_api_accuracy, games.opp_api_accuracy),
                     win_termination = COALESCE(EXCLUDED.win_termination, games.win_termination),
-                    started_at = COALESCE(games.started_at, EXCLUDED.started_at)
+                    started_at = COALESCE(games.started_at, EXCLUDED.started_at),
+                    rated = EXCLUDED.rated
                 """
             )
             with conn.cursor() as cur:
@@ -744,6 +758,10 @@ def fetch_and_store_games(
         )
         print(archive_msg)
         report(archive_msg)
+    if rated_missing:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE games SET rated = 1 WHERE rated IS NULL")
+        conn.commit()
     print(f"Metadata sync complete: {inserted} games stored.")
     return inserted
 

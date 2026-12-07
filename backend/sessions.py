@@ -283,15 +283,63 @@ def _iso(dt: datetime) -> str:
     return _as_utc(dt).isoformat()
 
 
-def analyse(all_games: list[dict], counted_ids: Optional[set] = None, recent: int = 12) -> dict:
-    """Sessions from all games in the window; statistics over the games in `counted_ids`
-    (the dashboard filters), so a filter like "white only" still keeps true session positions."""
+def _prepare(all_games: list[dict]) -> list[list[dict]]:
     for g in all_games:
         g["started_at"] = _as_utc(g["started_at"] or g["played_at"])
         g["played_at"] = _as_utc(g["played_at"])
     sessions = build_sessions(all_games)
     for s in sessions:
         _annotate_streaks(s)
+    return sessions
+
+
+def _game_row(g: dict, counted_ids: Optional[set]) -> dict:
+    return {
+        "game_id": g["game_id"], "result": g["result"], "time_class": g["time_class"],
+        "started_at": _iso(g["started_at"]), "played_at": _iso(g["played_at"]),
+        "gap_min": g["gap_min"], "mini_break": g["mini_break"], "position": g["position"],
+        "accuracy": g.get("accuracy"), "opening_name": g.get("opening_name"),
+        "player_rating": g.get("player_rating"), "opponent_rating": g.get("opponent_rating"),
+        "blunders": g.get("blunders"), "analyzed": bool(g.get("analyzed")),
+        "counted": counted_ids is None or g["game_id"] in counted_ids,
+    }
+
+
+def _session_row(s: list[dict], counted_ids: Optional[set]) -> dict:
+    return {
+        "start": _iso(s[0]["started_at"]), "end": _iso(s[-1]["played_at"]),
+        "minutes": round((s[-1]["played_at"] - s[0]["started_at"]).total_seconds() / 60),
+        "wins": sum(1 for g in s if g["result"] == "win"),
+        "losses": sum(1 for g in s if g["result"] == "loss"),
+        "draws": sum(1 for g in s if g["result"] == "draw"),
+        "mini_breaks": sum(1 for g in s if g["mini_break"]),
+        "games": [_game_row(g, counted_ids) for g in s],
+    }
+
+
+def page_sessions(all_games: list[dict], counted_ids: Optional[set] = None,
+                  offset: int = 0, limit: int = 10) -> dict:
+    """Sessions newest first, one page at a time. Only sessions with at least one game
+    matching the dashboard filters are listed (the other games still show, faded)."""
+    sessions = [s for s in _prepare(all_games)
+                if counted_ids is None or any(g["game_id"] in counted_ids for g in s)]
+    sessions.reverse()
+    page = sessions[offset:offset + limit]
+    return {"total": len(sessions), "offset": offset, "limit": limit,
+            "sessions": [_session_row(s, counted_ids) for s in page]}
+
+
+def session_timeline(games: list[dict]) -> list[dict]:
+    """The given games (one session) in order, with gap_min / mini_break / position /
+    elapsed_min / prev_state filled in, for the Gemini session review."""
+    return [g for s in _prepare(games) for g in s]
+
+
+def analyse(all_games: list[dict], counted_ids: Optional[set] = None) -> dict:
+    """Sessions from all games in the window; statistics over the games in `counted_ids`
+    (the dashboard filters), so a filter like "white only" still keeps true session positions.
+    The sessions themselves are listed a page at a time by `page_sessions`."""
+    sessions = _prepare(all_games)
 
     flat = [g for s in sessions for g in s]
     counted = [g for g in flat if counted_ids is None or g["game_id"] in counted_ids]
@@ -317,28 +365,6 @@ def analyse(all_games: list[dict], counted_ids: Optional[set] = None, recent: in
         [("short", "1–3 game sessions"), ("medium", "4–7 game sessions"), ("long", "8+ game sessions")],
     )
 
-    def game_row(g):
-        return {
-            "game_id": g["game_id"], "result": g["result"], "time_class": g["time_class"],
-            "started_at": _iso(g["started_at"]), "played_at": _iso(g["played_at"]),
-            "gap_min": g["gap_min"], "mini_break": g["mini_break"], "position": g["position"],
-            "accuracy": g.get("accuracy"), "opening_name": g.get("opening_name"),
-            "player_rating": g.get("player_rating"), "opponent_rating": g.get("opponent_rating"),
-            "blunders": g.get("blunders"), "counted": counted_ids is None or g["game_id"] in counted_ids,
-        }
-
-    recent_sessions = []
-    for s in reversed(sessions[-recent:]):
-        recent_sessions.append({
-            "start": _iso(s[0]["started_at"]), "end": _iso(s[-1]["played_at"]),
-            "minutes": round((s[-1]["played_at"] - s[0]["started_at"]).total_seconds() / 60),
-            "wins": sum(1 for g in s if g["result"] == "win"),
-            "losses": sum(1 for g in s if g["result"] == "loss"),
-            "draws": sum(1 for g in s if g["result"] == "draw"),
-            "mini_breaks": sum(1 for g in s if g["mini_break"]),
-            "games": [game_row(g) for g in s],
-        })
-
     return {
         "rules": {"session_gap_min": SESSION_GAP_MIN, "mini_break_min": MINI_BREAK_MIN,
                   "min_sample": MIN_SAMPLE},
@@ -363,5 +389,4 @@ def analyse(all_games: list[dict], counted_ids: Optional[set] = None, recent: in
             "by_position": fatigue_point(by_position, baseline_n=3),
             "by_elapsed": fatigue_point(by_elapsed, baseline_n=2),
         },
-        "recent_sessions": recent_sessions,
     }

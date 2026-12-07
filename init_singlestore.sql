@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS games (
     pgn_raw LONGTEXT,
     analyzed BOOLEAN DEFAULT FALSE,
     started_at DATETIME(6),          -- from the PGN header; played_at is the end time
+    rated SMALLINT,                  -- 1 rated, 0 unrated; NULL until known (treated as rated)
     PRIMARY KEY (game_id),
     SHARD KEY (game_id),
     SORT KEY (played_at DESC, time_class, player_color)

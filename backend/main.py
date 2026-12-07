@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from typing import Optional
 import chess
 import chess.pgn
@@ -47,6 +48,50 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ------------------------------------------------------------------------------
+# Rated / unrated: a global filter. Every request may carry ?rated=rated|all|unrated
+# (default rated); build_filters applies it, so all stats exclude unrated games unless
+# asked. A pure ASGI middleware (not BaseHTTPMiddleware) so the value reaches the
+# threadpool where the endpoints run.
+# ------------------------------------------------------------------------------
+RATED_MODES = ("rated", "all", "unrated")
+RATED_ONLY_SQL = "COALESCE(g.rated, 1) = 1"  # NULL = not yet known: treated as rated
+_rated_mode: ContextVar[str] = ContextVar("rated_mode", default="rated")
+
+
+def rated_mode(value: Optional[str] = None) -> str:
+    value = (value or _rated_mode.get() or "rated").lower()
+    return value if value in RATED_MODES else "rated"
+
+
+def rated_clause(mode: Optional[str] = None) -> Optional[str]:
+    mode = rated_mode(mode)
+    if mode == "rated":
+        return RATED_ONLY_SQL
+    if mode == "unrated":
+        return "g.rated = 0"
+    return None
+
+
+class RatedScopeMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        from urllib.parse import parse_qs
+        qs = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        token = _rated_mode.set(rated_mode((qs.get("rated") or ["rated"])[0]))
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            _rated_mode.reset(token)
+
+
+app.add_middleware(RatedScopeMiddleware)
 
 
 @app.middleware("http")
@@ -597,9 +642,15 @@ def build_filters(
     endgame_entry: Optional[str] = None,
     opp_rating_bucket: Optional[str] = None,
     termination: Optional[str] = None,
+    rated: Optional[str] = None,
 ):
+    """Dashboard filters -> WHERE clause on `games g`. `rated` defaults to the request's
+    global rated/unrated choice (see RatedScopeMiddleware)."""
     clauses = ["1=1"]
     params = []
+    rc = rated_clause(rated)
+    if rc:
+        clauses.append(rc)
     if time_class and time_class != "all":
         clauses.append("g.time_class = %s")
         params.append(time_class)
@@ -847,10 +898,11 @@ def get_ratings_summary(
     p_acc_expr, o_acc_expr, diff_acc_expr = resolve_acc_exprs(accuracy_scale)
     with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
         with conn.cursor() as cur:
-            color_clause = ""
+            # Ratings only move in rated games, so this view ignores the global filter.
+            color_clause = f"AND {RATED_ONLY_SQL}"
             base_params = []
             if color and color != "all":
-                color_clause = "AND g.player_color = %s"
+                color_clause += " AND g.player_color = %s"
                 base_params.append(color)
 
             db.execute(
@@ -904,6 +956,7 @@ def get_ratings_summary(
                 days=days,
                 start_date=start_date,
                 end_date=end_date,
+                rated="rated",
             )
             db.execute(
                 cur,
@@ -2394,7 +2447,10 @@ def _game_scope(**kw) -> dict:
         kw["mistake_move_san"], kw["mistake_classification"], kw["end_phase"], kw["endgame_entry"],
         kw["opp_rating_bucket"], termination=kw["termination"],
     )
-    window_sql, window_params = build_filters(None, None, kw["days"], kw["start_date"], kw["end_date"])
+    # Sessions are built from every game played (unrated ones still take time and energy);
+    # only the filtered games are counted in the stats.
+    window_sql, window_params = build_filters(None, None, kw["days"], kw["start_date"], kw["end_date"],
+                                              rated="all")
     return {
         "where_sql": where_sql, "params": list(params),
         "window_sql": window_sql, "window_params": list(window_params),
@@ -2406,6 +2462,52 @@ def _game_scope(**kw) -> dict:
 _game_scope.__signature__ = inspect.signature(time_filter_scope).replace(return_annotation=dict)
 
 
+def _session_game_rows(cur, where_sql: str, params: list, lichess: bool = False) -> list[dict]:
+    """Per-game rows for session building: times, result, ratings, accuracy, errors."""
+    acc_sql = ("COALESCE(g.computed_accuracy, g.api_accuracy)" if lichess
+               else "COALESCE(g.api_accuracy, g.caps_accuracy, ms.caps_acc)")
+    caps = "GREATEST(0.0, LEAST(100.0, 101.5 * EXP(-0.068 * GREATEST(0.0, COALESCE(m.win_pct_drop, 0.0))) - 1.5))"
+    db.execute(cur, f"""
+        SELECT g.game_id, g.started_at, g.played_at, g.result, g.time_class, g.time_control,
+               g.player_color, g.player_rating, g.opponent_rating, g.opening_name, g.analyzed,
+               g.termination, g.win_termination, COALESCE(g.rated, 1) AS rated,
+               {acc_sql} AS accuracy, ms.blunders, ms.errors, ms.avg_move_sec
+        FROM games g
+        LEFT JOIN (
+            SELECT m.game_id,
+                   SUM(CASE WHEN m.is_player = TRUE AND m.classification = 'blunder' THEN 1 ELSE 0 END) AS blunders,
+                   SUM(CASE WHEN m.is_player = TRUE AND m.classification IN ('mistake', 'miss', 'blunder')
+                            THEN 1 ELSE 0 END) AS errors,
+                   AVG(CASE WHEN m.is_player = TRUE THEN m.time_spent_sec END) AS avg_move_sec,
+                   AVG(CASE WHEN m.is_player = TRUE AND m.ply > 8 THEN {caps} END) AS caps_acc
+            FROM moves m JOIN games g ON g.game_id = m.game_id
+            WHERE {where_sql} AND g.time_class <> 'daily'
+            GROUP BY m.game_id
+        ) ms ON ms.game_id = g.game_id
+        WHERE {where_sql} AND g.time_class <> 'daily'
+    """, list(params) + list(params))
+    return [
+        {**r, "accuracy": _num(r["accuracy"]), "avg_move_sec": _num(r["avg_move_sec"]),
+         "blunders": int(r["blunders"] or 0), "errors": int(r["errors"] or 0),
+         "analyzed": bool(r["analyzed"]), "rated": bool(r["rated"])}
+        for r in cur.fetchall()
+    ]
+
+
+def _session_inputs(scope: dict) -> tuple[list[dict], set]:
+    """Every game in the date window (sessions are built from these) and the ids of the
+    games matching all the dashboard filters (the ones counted in the statistics)."""
+    lichess = (scope["accuracy_scale"] or "").lower() == "lichess"
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn, conn.cursor() as cur:
+        games = _session_game_rows(cur, scope["window_sql"], scope["window_params"], lichess)
+        db.execute(cur, f"""
+            SELECT g.game_id FROM games g{scope["gms_join"]}
+            WHERE ({scope["where_sql"]}) AND g.time_class <> 'daily'
+        """, scope["params"])
+        counted = {r["game_id"] for r in cur.fetchall()}
+    return games, counted
+
+
 @app.get("/api/sessions")
 def get_session_insights(scope: dict = Depends(_game_scope)):
     """Playing sessions (games no more than 30 min apart) and how play changes through them.
@@ -2413,41 +2515,20 @@ def get_session_insights(scope: dict = Depends(_game_scope)):
     Sessions are built from every non-daily game in the date window, whatever the other
     filters; the statistics count only the games matching all the dashboard filters.
     """
-    lichess = (scope["accuracy_scale"] or "").lower() == "lichess"
-    acc_sql = ("COALESCE(g.computed_accuracy, g.api_accuracy)" if lichess
-               else "COALESCE(g.api_accuracy, g.caps_accuracy, ms.caps_acc)")
-    caps = "GREATEST(0.0, LEAST(100.0, 101.5 * EXP(-0.068 * GREATEST(0.0, COALESCE(m.win_pct_drop, 0.0))) - 1.5))"
-    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn, conn.cursor() as cur:
-        db.execute(cur, f"""
-            SELECT g.game_id, g.started_at, g.played_at, g.result, g.time_class,
-                   g.player_rating, g.opponent_rating, g.opening_name, g.analyzed,
-                   {acc_sql} AS accuracy, ms.blunders, ms.errors, ms.avg_move_sec
-            FROM games g
-            LEFT JOIN (
-                SELECT m.game_id,
-                       SUM(CASE WHEN m.is_player = TRUE AND m.classification = 'blunder' THEN 1 ELSE 0 END) AS blunders,
-                       SUM(CASE WHEN m.is_player = TRUE AND m.classification IN ('mistake', 'miss', 'blunder')
-                                THEN 1 ELSE 0 END) AS errors,
-                       AVG(CASE WHEN m.is_player = TRUE THEN m.time_spent_sec END) AS avg_move_sec,
-                       AVG(CASE WHEN m.is_player = TRUE AND m.ply > 8 THEN {caps} END) AS caps_acc
-                FROM moves m JOIN games g ON g.game_id = m.game_id
-                WHERE {scope["window_sql"]} AND g.time_class <> 'daily'
-                GROUP BY m.game_id
-            ) ms ON ms.game_id = g.game_id
-            WHERE {scope["window_sql"]} AND g.time_class <> 'daily'
-        """, scope["window_params"] + scope["window_params"])
-        games = [
-            {**r, "accuracy": _num(r["accuracy"]), "avg_move_sec": _num(r["avg_move_sec"]),
-             "blunders": int(r["blunders"] or 0), "errors": int(r["errors"] or 0),
-             "analyzed": bool(r["analyzed"])}
-            for r in cur.fetchall()
-        ]
-        db.execute(cur, f"""
-            SELECT g.game_id FROM games g{scope["gms_join"]}
-            WHERE ({scope["where_sql"]}) AND g.time_class <> 'daily'
-        """, scope["params"])
-        counted = {r["game_id"] for r in cur.fetchall()}
+    games, counted = _session_inputs(scope)
     return sessions.analyse(games, counted)
+
+
+@app.get("/api/sessions/list")
+def list_sessions(
+    scope: dict = Depends(_game_scope),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=50),
+):
+    """Sessions in the date window, newest first, a page at a time (only sessions with at
+    least one game matching the dashboard filters)."""
+    games, counted = _session_inputs(scope)
+    return sessions.page_sessions(games, counted, offset, limit)
 
 
 @app.get("/api/time-insights/blunders")
@@ -2639,7 +2720,8 @@ def list_games(
                     {MOVE_COUNT_EXPR} AS total_moves,
                     {MY_BOOK_MOVES_EXPR} AS my_book_moves,
                     {LEFT_BOOK_FIRST_EXPR} AS left_book_first,
-                    g.analyzed
+                    g.analyzed,
+                    COALESCE(g.rated, 1) AS rated
                 FROM games g
                 LEFT JOIN ({GAME_MOVE_STATS_SQL}) gms ON gms.game_id = g.game_id
                 WHERE {where_sql}
@@ -2652,6 +2734,7 @@ def list_games(
             for g in games:
                 g["has_official_chesscom_acc"] = bool(g.get("has_official_chesscom_acc"))
                 g["analyzed"] = bool(g.get("analyzed"))
+                g["rated"] = bool(g.get("rated"))
 
     return {"total": total, "games": games}
 
@@ -2972,23 +3055,109 @@ def ai_review_games_batch(req: AIBatchRequest, request: Request, x_admin_token: 
         except ai.AIError as exc:
             _raise_ai(exc)
 
-        # Save each game's review as its single-game review too, so opening the game shows it.
-        if not out.get("cached") and not out.get("deep_fallback"):
-            kind = "game-deep" if req.deep else "game"
-            by_id = {g["game_id"]: g for g in out["result"].get("games", []) if not g.get("missing")}
-            for game, moves in items:
-                review = by_id.get(str(game["game_id"]))
-                if not review:
-                    continue
-                single = {k: v for k, v in review.items() if k != "game_id"}
-                key = ai.cache_key(kind, ai.build_game_prompt(game, moves), deep=req.deep)
-                ai.cache_put(conn, DB_BACKEND, key, kind, str(game["game_id"]), out["model"],
-                             single, request.state.user_email)
+        _save_game_reviews(conn, out, items, req.deep, request.state.user_email)
 
     resp = _ai_response(out)
     resp["games_meta"] = [_game_meta(g) for g, _ in items]
     resp["skipped"] = skipped
     return resp
+
+
+class AISessionRequest(BaseModel):
+    game_ids: list[str]            # every game of the session
+    refresh: bool = False
+    deep: bool = False
+
+
+AI_SESSION_MAX_GAMES = 200        # timeline rows (cheap)
+AI_SESSION_DETAIL_GAMES = 10      # games sent move by move and reviewed individually
+
+
+@app.post("/api/ai/session")
+def ai_review_session(req: AISessionRequest, request: Request, x_admin_token: Optional[str] = Header(None)):
+    """Review a playing session: how it went from start to finish (momentum, tilt, breaks,
+    fatigue, when to stop) from a timeline of every game, plus individual reviews of up to
+    10 games (the ones with the most errors when the session is longer)."""
+    _require_admin(request, x_admin_token, "use the AI coach")
+    if not ai.enabled():
+        raise HTTPException(status_code=503, detail="Gemini is not configured (set GEMINI_API_KEY)")
+    ids = list(dict.fromkeys(str(g).strip() for g in req.game_ids if str(g).strip()))
+    if not ids:
+        raise HTTPException(status_code=400, detail="No games in this session")
+    if len(ids) > AI_SESSION_MAX_GAMES:
+        raise HTTPException(status_code=400, detail=f"Sessions of more than {AI_SESSION_MAX_GAMES} games can't be reviewed")
+
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        with conn.cursor() as cur:
+            placeholders = ", ".join(["%s"] * len(ids))
+            rows = _session_game_rows(cur, f"g.game_id IN ({placeholders})", ids)
+        timeline = sessions.session_timeline(rows)
+        if not timeline:
+            raise HTTPException(status_code=404, detail="Session games not found")
+        analysed = [g for g in timeline if g["analyzed"]]
+        if not analysed:
+            raise HTTPException(status_code=409, detail="None of this session's games have been analysed by Stockfish yet")
+        detail = analysed
+        if len(detail) > AI_SESSION_DETAIL_GAMES:
+            worst = sorted(detail, key=lambda g: (-g["errors"], -g["blunders"], g["accuracy"] or 100))
+            keep = {g["game_id"] for g in worst[:AI_SESSION_DETAIL_GAMES]}
+            detail = [g for g in timeline if g["game_id"] in keep]
+        position = {g["game_id"]: g["position"] for g in timeline}
+
+        items, skipped = [], [{"game_id": g["game_id"], "reason": "not analysed by Stockfish yet"}
+                              for g in timeline if not g["analyzed"]]
+        lines_until = time.monotonic() + AI_BATCH_LINES_SECONDS
+        for g in detail:
+            try:
+                game, moves = _load_game_for_ai(conn, g["game_id"], with_lines=time.monotonic() < lines_until)
+            except HTTPException:
+                skipped.append({"game_id": g["game_id"], "reason": "not found"})
+                continue
+            if moves:
+                items.append((game, moves))
+        if not items:
+            raise HTTPException(status_code=409, detail="None of this session's games have been analysed by Stockfish yet")
+
+        prompt = ai.build_session_prompt(timeline, items, position)
+        try:
+            out = ai.cached_generate(
+                conn, DB_BACKEND, "session", ",".join(g["game_id"] for g in timeline),
+                ai.COACH_SYSTEM, prompt, ai.SESSION_SCHEMA, req.refresh, request.state.user_email,
+                postprocess=lambda r: ai.fix_batch(r, items), deep=req.deep, per_attempt=100,
+            )
+        except ai.AIError as exc:
+            _raise_ai(exc)
+        _save_game_reviews(conn, out, items, req.deep, request.state.user_email)
+
+    resp = _ai_response(out)
+    resp["games_meta"] = [{**_game_meta(g), "position": position.get(str(g["game_id"]))} for g, _ in items]
+    resp["session"] = {
+        "games": len(timeline),
+        "reviewed": len(items),
+        "start": timeline[0]["started_at"].isoformat(),
+        "end": timeline[-1]["played_at"].isoformat(),
+        "wins": sum(1 for g in timeline if g["result"] == "win"),
+        "losses": sum(1 for g in timeline if g["result"] == "loss"),
+        "draws": sum(1 for g in timeline if g["result"] == "draw"),
+    }
+    resp["skipped"] = skipped
+    return resp
+
+
+def _save_game_reviews(conn, out: dict, items: list, deep: bool, user_email: Optional[str]) -> None:
+    """Save each game's review from a multi-game answer as that game's single review too,
+    so opening the game shows it."""
+    if out.get("cached") or out.get("deep_fallback"):
+        return
+    kind = "game-deep" if deep else "game"
+    by_id = {g["game_id"]: g for g in out["result"].get("games", []) if not g.get("missing")}
+    for game, moves in items:
+        review = by_id.get(str(game["game_id"]))
+        if not review:
+            continue
+        single = {k: v for k, v in review.items() if k != "game_id"}
+        key = ai.cache_key(kind, ai.build_game_prompt(game, moves), deep=deep)
+        ai.cache_put(conn, DB_BACKEND, key, kind, str(game["game_id"]), out["model"], single, user_email)
 
 
 def _game_meta(g: dict) -> dict:
@@ -3208,6 +3377,7 @@ def ai_insights(req: AIInsightsRequest, request: Request, x_admin_token: Optiona
     if req.focus not in ai.FOCUS_BRIEFS:
         raise HTTPException(status_code=400, detail=f"Unknown focus '{req.focus}'")
     params = {k: v for k, v in (req.filters or {}).items() if isinstance(v, (str, int, float, bool)) or v is None}
+    _rated_mode.set(rated_mode(str(params.get("rated") or "rated")))  # filters arrive in the body
     insights = _call_endpoint(get_insights, params, trend_granularity="auto", trend_games=100)
     time_data = None
     if req.focus == "time":
@@ -3216,7 +3386,6 @@ def ai_insights(req: AIInsightsRequest, request: Request, x_admin_token: Optiona
     elif req.focus == "sessions":
         scope = _call_endpoint(_game_scope, params)
         time_data = _call_endpoint(get_session_insights, params, scope=scope)
-        time_data.pop("recent_sessions", None)  # per-game detail; the aggregates are what matter
     prompt = ai.build_insights_prompt(req.focus, params, insights, time_data)
     with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
         try:
