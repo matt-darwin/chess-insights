@@ -228,6 +228,7 @@ export default function App() {
   const [expandedMistakeKey, setExpandedMistakeKey] = useState(null);
   const [drillChartMode, setDrillChartMode] = useState("daily");
   const [filters, setFilters] = useState({
+    rated: "rated",
     time_class: "all",
     color: "all",
     days: DEFAULT_DAYS,
@@ -331,6 +332,7 @@ export default function App() {
 
   const buildQueryParams = (extra = {}) => {
     const params = new URLSearchParams({
+      rated: filters.rated,
       time_class: filters.time_class,
       color: filters.color,
       days: String(filters.days),
@@ -383,6 +385,7 @@ export default function App() {
   const fetchOpeningsHierarchy = async () => {
     try {
       const params = new URLSearchParams({
+        rated: filters.rated,
         time_class: filters.time_class,
         color: filters.color,
         days: String(filters.days),
@@ -452,7 +455,7 @@ export default function App() {
 
   useEffect(() => {
     fetchOpeningsHierarchy();
-  }, [filters.time_class, filters.color, filters.days, filters.start_date, filters.end_date]);
+  }, [filters.rated, filters.time_class, filters.color, filters.days, filters.start_date, filters.end_date]);
 
   useEffect(() => {
     setChartColors({});
@@ -485,6 +488,7 @@ export default function App() {
 
   const resetAllFilters = () => {
     setFilters({
+      rated: "rated",
       time_class: "all",
       color: "all",
       days: DEFAULT_DAYS,
@@ -550,6 +554,7 @@ export default function App() {
 
   const isCustomRange = Boolean(filters.start_date || filters.end_date);
   const hasActiveFilters =
+    filters.rated !== "rated" ||
     filters.time_class !== "all" ||
     filters.color !== "all" ||
     (!isCustomRange && filters.days !== DEFAULT_DAYS) ||
@@ -603,6 +608,21 @@ export default function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
+              <select
+                value={filters.rated}
+                onChange={(e) => setFilters({ ...filters, rated: e.target.value })}
+                title="Unrated games are left out of every stat unless you include them here"
+                className={`border text-sm rounded-lg px-3 py-2 focus:outline-none ${
+                  filters.rated === "rated"
+                    ? "bg-slate-800 border-slate-700"
+                    : "bg-amber-500/10 border-amber-500/50 text-amber-200"
+                }`}
+              >
+                <option value="rated">Rated games</option>
+                <option value="all">Rated + unrated</option>
+                <option value="unrated">Unrated only</option>
+              </select>
+
               <select
                 value={filters.time_class}
                 onChange={(e) => setFilters({ ...filters, time_class: e.target.value })}
@@ -3119,8 +3139,16 @@ export default function App() {
                       <td className="py-2.5 px-2 text-xs text-slate-300 whitespace-nowrap">
                         {new Date(g.played_at).toLocaleDateString()}
                       </td>
-                      <td className="py-2.5 px-2 text-xs capitalize text-slate-400">
+                      <td className="py-2.5 px-2 text-xs capitalize text-slate-400 whitespace-nowrap">
                         {g.time_class}
+                        {g.rated === false && (
+                          <span
+                            title="Unrated game"
+                            className="ml-1.5 normal-case text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                          >
+                            unrated
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-2">
                         <span

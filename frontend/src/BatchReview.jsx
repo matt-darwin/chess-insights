@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Sparkles, ChevronLeft, ChevronRight, X, Layers, Target, Brain, AlertTriangle, MessageSquare } from "lucide-react";
+import { Sparkles, ChevronLeft, ChevronRight, X, Layers, Target, Brain, AlertTriangle, MessageSquare, TrendingDown, Coffee } from "lucide-react";
 import GameModal from "./GameModal";
 import { AIChat } from "./AIChat";
 import {
@@ -35,7 +35,7 @@ function GameHeader({ meta, index }) {
   const opp = meta.opponent_rating ? ` vs ${meta.opponent_rating}` : "";
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
-      <span className="font-semibold text-slate-100 text-sm">Game {index + 1}</span>
+      <span className="font-semibold text-slate-100 text-sm">Game {meta.position ?? index + 1}</span>
       <span
         className={`px-1.5 py-0.5 rounded border capitalize ${RESULT_STYLES[meta.result] || RESULT_STYLES.draw}`}
       >
@@ -58,11 +58,22 @@ function GameHeader({ meta, index }) {
   );
 }
 
+function sessionWhen(session) {
+  if (!session?.start) return "";
+  const start = new Date(session.start);
+  const end = new Date(session.end);
+  const t = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return `${start.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}, ${t(start)}–${t(end)}`;
+}
+
 /**
  * Reviews up to BATCH_MAX games in one Gemini request: an overall summary across the games,
  * then a pager through each game's own review. Turning points open the game replay at that move.
+ *
+ * With `session` (a session from /api/sessions/list), `gameIds` are all the session's games and
+ * the review covers the session as a whole (arc, when to stop) plus up to 10 of its games.
  */
-export default function BatchReview({ gameIds, deep = false, onClose }) {
+export default function BatchReview({ gameIds, deep = false, onClose, session = null }) {
   const status = useAIStatus();
   const deepModel = status?.deep_model;
   const [state, setState] = useState({ loading: true, data: null, error: null, deep: false });
@@ -72,7 +83,7 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
 
   const run = (refresh = false, deep = false) => {
     setState((s) => ({ ...s, loading: true, error: null, deep }));
-    postJSON("/api/ai/games/batch", { game_ids: gameIds, refresh, deep })
+    postJSON(session ? "/api/ai/session" : "/api/ai/games/batch", { game_ids: gameIds, refresh, deep })
       .then((data) => setState({ loading: false, data, error: null, deep }))
       .catch((err) => setState((s) => ({ ...s, loading: false, error: err.message })));
   };
@@ -131,7 +142,15 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
         >
           <div className="flex items-start justify-between gap-3">
             <h2 className="flex items-center gap-2 text-lg font-semibold text-violet-100">
-              <Sparkles className="w-5 h-5 text-violet-400" /> Gemini review of {gameIds.length} games
+              <Sparkles className="w-5 h-5 text-violet-400" />
+              {session ? (
+                <span>
+                  Gemini review of a {gameIds.length}-game session
+                  <span className="block text-xs font-normal text-slate-400">{sessionWhen(session)}</span>
+                </span>
+              ) : (
+                `Gemini review of ${gameIds.length} games`
+              )}
             </h2>
             <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 cursor-pointer">
               <X className="w-4 h-4" />
@@ -144,6 +163,8 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
               label={
                 state.deep
                   ? deepThinking(deepModel)
+                  : session
+                  ? `Gemini is reviewing your ${gameIds.length}-game session. This usually takes a minute or two…`
                   : `Gemini is reviewing ${gameIds.length} games together. This usually takes up to a minute…`
               }
             />
@@ -153,7 +174,18 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
             <div className={`space-y-5 ${state.loading ? "opacity-60" : ""}`}>
               <DeepBadge meta={data} deepModel={deepModel} />
 
-              {data.skipped?.length > 0 && (
+              {session && data.session && data.session.reviewed < data.session.games && (
+                <p className="text-xs text-slate-400">
+                  The session review uses all {data.session.games} games; individual reviews cover{" "}
+                  {data.session.reviewed} of them
+                  {data.session.games - (data.skipped?.length || 0) > data.session.reviewed
+                    ? " (the analysed games with the most errors)"
+                    : ""}
+                  .
+                </p>
+              )}
+
+              {data.skipped?.length > 0 && !session && (
                 <p className="flex items-start gap-2 text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-md px-2 py-1.5">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                   Skipped {data.skipped.length} game{data.skipped.length === 1 ? "" : "s"}:{" "}
@@ -164,9 +196,21 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
               {overall && (
                 <section className="space-y-3">
                   <h3 className="flex items-center gap-2 text-xs uppercase tracking-wider text-slate-400">
-                    <Layers className="w-3.5 h-3.5" /> Across these games
+                    <Layers className="w-3.5 h-3.5" /> {session ? "Across the session" : "Across these games"}
                   </h3>
                   <p className="text-sm text-slate-100 leading-relaxed">{overall.summary}</p>
+                  {overall.arc?.length > 0 && (
+                    <PointList icon={TrendingDown} tone="sky" title="How the session went" items={overall.arc} />
+                  )}
+                  {overall.stop_advice && (
+                    <p className="flex items-start gap-2 text-sm text-amber-100 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+                      <Coffee className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                      <span>
+                        <span className="font-semibold text-amber-300">When to stop: </span>
+                        {overall.stop_advice}
+                      </span>
+                    </p>
+                  )}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <PointList icon={Layers} tone="sky" title="Recurring patterns" items={overall.patterns} />
                     <PointList icon={Target} tone="amber" title="What to work on" items={overall.recommendations} />
@@ -198,7 +242,7 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
                                 : `${RESULT_STYLES[m?.result] || RESULT_STYLES.draw} hover:brightness-125`
                             }`}
                           >
-                            {i + 1}
+                            {m?.position ?? i + 1}
                           </button>
                         );
                       })}
@@ -271,7 +315,7 @@ export default function BatchReview({ gameIds, deep = false, onClose }) {
                 <AIChat
                   gameIds={games.filter((g) => !g.missing).map((g) => g.game_id)}
                   initialGames={(data.games_meta || []).filter((m) => games.some((g) => g.game_id === m.game_id && !g.missing))}
-                  seed={{ kind: "multi-game review", ...data.result }}
+                  seed={{ kind: session ? "session review" : "multi-game review", ...data.result }}
                   onOpenGame={(gid) => {
                     const i = games.findIndex((g) => g.game_id === gid);
                     if (i >= 0) setPage(i);

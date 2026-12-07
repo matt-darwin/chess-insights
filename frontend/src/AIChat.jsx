@@ -90,7 +90,7 @@ function GamePicker({ exclude, room, onAdd, onClose }) {
   const PAGE = 15;
 
   useEffect(() => {
-    const qs = new URLSearchParams({ days: "0", limit: String(PAGE), offset: String(offset) });
+    const qs = new URLSearchParams({ days: "0", rated: "all", limit: String(PAGE), offset: String(offset) });
     if (search.trim()) qs.set("search", search.trim());
     const t = setTimeout(() => {
       fetch(`/api/games?${qs}`)

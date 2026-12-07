@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS games (
     total_moves INTEGER,
     pgn_raw TEXT,
     analyzed BOOLEAN DEFAULT FALSE,
-    started_at TIMESTAMPTZ           -- from the PGN header; played_at is the end time
+    started_at TIMESTAMPTZ,          -- from the PGN header; played_at is the end time
+    rated SMALLINT                   -- 1 rated, 0 unrated; NULL until known (treated as rated)
 );
 
 CREATE TABLE IF NOT EXISTS moves (

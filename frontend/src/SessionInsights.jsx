@@ -11,8 +11,12 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Coffee, Layers, Timer, Repeat, TrendingDown, CheckCircle2 } from "lucide-react";
+import { Coffee, Layers, Timer, Repeat, TrendingDown, CheckCircle2, ChevronLeft, ChevronRight, Sparkles } from "lucide-react";
 import useChartHeight from "./useChartHeight";
+import BatchReview from "./BatchReview";
+import { useAIStatus } from "./AICoach";
+
+const SESSIONS_PAGE = 10;
 
 const TOOLTIP_STYLE = { backgroundColor: "#0f172a", borderColor: "#334155" };
 const GOOD = "#10b981";
@@ -324,7 +328,8 @@ function FatigueCallout({ data, view }) {
   );
 }
 
-function SessionStrip({ session, onOpenGame }) {
+function SessionStrip({ session, onOpenGame, onReview }) {
+  const analysed = session.games.filter((g) => g.analyzed).length;
   const start = new Date(session.start);
   const end = new Date(session.end);
   const sameDay = start.toDateString() === end.toDateString();
@@ -337,7 +342,7 @@ function SessionStrip({ session, onOpenGame }) {
           {sameDay ? t(end) : `${end.toLocaleDateString([], { day: "numeric", month: "short" })} ${t(end)}`}
         </p>
         <p className="text-slate-500">
-          {fmtMinutes(session.minutes)} · {session.games.length} games ·{" "}
+          {fmtMinutes(session.minutes)} · {session.games.length} game{session.games.length === 1 ? "" : "s"} ·{" "}
           <span className="text-emerald-400">{session.wins}W</span>{" "}
           <span className="text-rose-400">{session.losses}L</span>
           {session.draws ? <span className="text-slate-400"> {session.draws}D</span> : null}
@@ -369,7 +374,110 @@ function SessionStrip({ session, onOpenGame }) {
           </React.Fragment>
         ))}
       </div>
+      {onReview && (
+        <button
+          onClick={() => onReview(session)}
+          disabled={!analysed}
+          title={
+            analysed
+              ? `Ask Gemini how this session went${
+                  analysed > 10 ? " (the session as a whole, plus the 10 analysed games with the most errors)" : ""
+                }`
+              : "None of these games have been analysed by Stockfish yet"
+          }
+          className="sm:ml-auto shrink-0 self-start sm:self-center flex items-center gap-1 text-[11px] text-violet-300 hover:text-violet-100 border border-violet-500/30 hover:bg-violet-500/10 rounded-md px-2 py-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <Sparkles className="w-3 h-3" /> Review session
+        </button>
+      )}
     </li>
+  );
+}
+
+function SessionList({ queryString, onOpenGame }) {
+  const ai = useAIStatus();
+  const [offset, setOffset] = useState(0);
+  const [list, setList] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [review, setReview] = useState(null); // a session
+
+  useEffect(() => setOffset(0), [queryString]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    const qs = new URLSearchParams(queryString || "");
+    qs.set("offset", String(offset));
+    qs.set("limit", String(SESSIONS_PAGE));
+    fetch(`/api/sessions/list?${qs}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((json) => !cancelled && setList(json))
+      .catch((err) => !cancelled && setError(`Couldn't load sessions (${err.message}).`))
+      .finally(() => !cancelled && setLoading(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [queryString, offset]);
+
+  const total = list?.total || 0;
+  const pages = Math.max(1, Math.ceil(total / SESSIONS_PAGE));
+  const page = Math.floor(offset / SESSIONS_PAGE);
+  const pager = (
+    <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+      <span>
+        {total
+          ? `Sessions ${offset + 1}–${Math.min(offset + SESSIONS_PAGE, total)} of ${total} (newest first)`
+          : "No sessions"}
+      </span>
+      {pages > 1 && (
+        <span className="flex items-center gap-1.5">
+          <button
+            onClick={() => setOffset(Math.max(0, offset - SESSIONS_PAGE))}
+            disabled={page === 0 || loading}
+            className="flex items-center gap-0.5 px-2 py-1 rounded-md border border-slate-700 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" /> Newer
+          </button>
+          <span>
+            Page {page + 1} of {pages}
+          </span>
+          <button
+            onClick={() => setOffset(offset + SESSIONS_PAGE)}
+            disabled={page >= pages - 1 || loading}
+            className="flex items-center gap-0.5 px-2 py-1 rounded-md border border-slate-700 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+          >
+            Older <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </span>
+      )}
+    </div>
+  );
+
+  return (
+    <>
+      {error && <p className="text-sm text-rose-300">{error}</p>}
+      {pager}
+      <ul className={`divide-y divide-slate-800/70 ${loading ? "opacity-50" : ""}`}>
+        {(list?.sessions || []).map((sess) => (
+          <SessionStrip
+            key={sess.start}
+            session={sess}
+            onOpenGame={onOpenGame}
+            onReview={ai?.enabled ? setReview : null}
+          />
+        ))}
+      </ul>
+      {pages > 1 && <div className="pt-2 border-t border-slate-800/70">{pager}</div>}
+      {review && (
+        <BatchReview
+          session={review}
+          gameIds={review.games.map((g) => g.game_id)}
+          onClose={() => setReview(null)}
+        />
+      )}
+    </>
   );
 }
 
@@ -379,7 +487,6 @@ export default function SessionInsights({ queryString, onOpenGame }) {
   const [error, setError] = useState(null);
   const [view, setView] = useState("position");
   const [metric, setMetric] = useState("expected"); // "expected" | "results"
-  const [showAllSessions, setShowAllSessions] = useState(false);
   const chartH = useChartHeight();
 
   useEffect(() => {
@@ -403,7 +510,6 @@ export default function SessionInsights({ queryString, onOpenGame }) {
     metric === "expected"
       ? "Bars: score vs rating expectation (points; above zero = better than your ratings predict)."
       : "Bars: share of games won (green), drawn (grey) and lost (red).";
-  const sessionsShown = showAllSessions ? data?.recent_sessions || [] : (data?.recent_sessions || []).slice(0, 5);
 
   return (
     <section className="space-y-4">
@@ -545,21 +651,9 @@ export default function SessionInsights({ queryString, onOpenGame }) {
 
           <Card
             title="Recent sessions"
-            subtitle="Each square is a game (green win, red loss, grey draw); ☕ marks a mini break. Click a game to replay it."
+            subtitle="Each square is a game (green win, red loss, grey draw; faded = outside the current filters); ☕ marks a mini break. Click a game to replay it, or ask Gemini to review a whole session."
           >
-            <ul className="divide-y divide-slate-800/70">
-              {sessionsShown.map((sess) => (
-                <SessionStrip key={sess.start} session={sess} onOpenGame={onOpenGame} />
-              ))}
-            </ul>
-            {(data.recent_sessions || []).length > 5 && (
-              <button
-                onClick={() => setShowAllSessions((v) => !v)}
-                className="mt-2 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-              >
-                {showAllSessions ? "Show fewer" : `Show ${data.recent_sessions.length - 5} more`}
-              </button>
-            )}
+            <SessionList queryString={queryString} onOpenGame={onOpenGame} />
           </Card>
         </div>
       )}

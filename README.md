@@ -207,6 +207,7 @@ Use the **Accuracy Scale** selector in the top filter bar to switch the primary 
 
 ### Global Filters & Interactive Drill-Downs
 All charts and tables respond dynamically to the top filter bar—and **clicking almost any bar, slice, or row filters the entire dashboard**:
+* **Rated / Unrated:** Unrated games are left out of every stat by default. Pick **Rated + unrated** or **Unrated only** to include or study them; the selector turns amber while it's not on the default, and unrated games are labelled in the game list. The rating cards and drill-down always use rated games (unrated games don't move your rating), and sessions are still built from every game played, with only the selected games counted.
 * **Date Range & Quick Presets:** Filter by custom start/end dates or one-click presets (`7D`, `30D`, `90D`, `YTD`, `All`).
 * **Time Control:** Filter by `bullet`, `blitz`, `rapid`, `daily`, or specific time control strings (e.g., `180`, `600`).
 * **Color & Result:** Filter by `white`/`black` and `win`/`loss`/`draw`.
@@ -327,7 +328,7 @@ A **session** is a run of games where each one starts no more than 30 minutes af
 * **Performance through a session:** score vs expectation (bars) and accuracy (line) by game number, by time into the session, or by games played since the last break. The box underneath names the **fatigue point**: the first point where results fall clearly below your first three games, by at least 3 points and by more than sampling noise, and stay down. If there is no such point, it says so.
 * **After wins and losses:** how the next game in the same session goes after a win, after 2+ wins, after a draw, after a loss and after 2+ losses (tilt).
 * **Breaks and session length:** playing straight on vs after a mini break, and short vs long sessions. Long sessions and play after losses are partly a choice (playing on to win rating back), so treat these as patterns, not proof.
-* **Recent sessions:** one row per session, with a square for each game (click to replay).
+* **Recent sessions:** every session in the date range, newest first, 10 per page, with a square for each game (click to replay; faded squares are outside the other filters). **Review session** asks Gemini how the whole session went (momentum, tilt, mini breaks, fatigue and when it would have paid to stop), using a timeline of every game, plus individual reviews of up to 10 games (the analysed games with the most errors in longer sessions). Those game reviews are saved as each game's own review too.
 
 Start times come from each game's PGN header. They are filled in for existing games when the API starts, and stored for new games at sync time.
 
@@ -529,7 +530,9 @@ Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs) (loca
 | `GET` | `/api/games` | Paginated game list supporting all dashboard filters. |
 | `GET` | `/api/games/{game_id}` | Game metadata, PGN, accuracies and ply-by-ply evaluations. |
 | `GET` | `/api/games/{game_id}/lines` | Stockfish's best move, line and second choice for each ply (computed on first request for older games). |
-| `GET` | `/api/sessions` | Playing sessions (30-minute gap rule, 10-minute mini breaks) and performance by game number, time into session, games since a break, previous results, breaks and session length; fatigue point; recent sessions. Accepts all dashboard filters. |
+| `GET` | `/api/sessions` | Playing sessions (30-minute gap rule, 10-minute mini breaks) and performance by game number, time into session, games since a break, previous results, breaks and session length; fatigue point. Accepts all dashboard filters. |
+| `GET` | `/api/sessions/list` | Sessions in the date range, newest first: `offset`, `limit` (default 10, max 50) plus all dashboard filters. Only sessions with a game matching the filters are listed. |
+| `POST` | `/api/ai/session` | Admin: Gemini review of a session (`game_ids` = all its games, `refresh`, `deep`): session arc, when to stop, patterns, and reviews of up to 10 games. |
 | `POST` | `/api/ai/chat` | Admin: send a message to a Gemini chat about games (`chat_id`, `message`, `game_ids` for a new chat, `add_game_ids`, `seed`, `deep`). |
 | `GET` / `DELETE` | `/api/ai/chats`, `/api/ai/chats/{chat_id}` | Admin: list, open or delete saved chats. |
 | `GET` | `/api/admin/status` | Sync modes, signed-in user, admin rights, the active run and the 20 most recent runs. |
@@ -537,6 +540,8 @@ Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs) (loca
 | `GET` | `/api/time-insights` | Move times, time by move quality, error rates by clock left / thinking time, and recent time-pressure blunders. Accepts all dashboard filters plus `pressure_seconds` (default `20`). |
 | `POST` | `/api/admin/runs` | Start a run: `{"task": "sync", "mode": "latest" \| "full" \| "sync_only"}`, `{"task": "reclassify"}` or `{"task": "reanalyze"}`. `409` if a run is active. |
 | `POST` | `/api/admin/runs/{run_id}/cancel` | Cancel a queued run. |
+
+Every stats endpoint accepts `rated` = `rated` (default) \| `all` \| `unrated`. `/api/ratings-summary` always uses rated games.
 
 With `AUTH_MODE=iap`, every endpoint except `/api/health` requires a valid IAP identity, and the `POST` endpoints require an admin email.
 

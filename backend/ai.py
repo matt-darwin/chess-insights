@@ -525,8 +525,13 @@ def describe_filters(params: dict) -> str:
         parts.append(f"last {days} days" if days > 0 else "all dates")
     if (params.get("color") or "all") != "all":
         parts.append(f"playing {params['color']}")
+    rated = (params.get("rated") or "rated").lower()
+    if rated == "all":
+        parts.append("rated and unrated games")
+    elif rated == "unrated":
+        parts.append("unrated games only")
     for k, v in params.items():
-        if k in ("time_class", "days", "start_date", "end_date", "color", "accuracy_scale",
+        if k in ("time_class", "days", "start_date", "end_date", "color", "accuracy_scale", "rated",
                  "trend_granularity", "trend_games", "pressure_seconds"):
             continue
         if v not in (None, "", "all"):
@@ -682,6 +687,76 @@ BATCH_SCHEMA = {
                 "required": ["game_id", "summary", "turning_points", "strengths", "improvements", "lesson"],
             },
         },
+    },
+    "required": ["overall", "games"],
+}
+
+
+def _session_line(g: dict) -> str:
+    gap = ("first game" if g.get("gap_min") is None
+           else f"{g['gap_min']:.0f} min after the previous game" + (" (mini break)" if g.get("mini_break") else ""))
+    result = g["result"]
+    how = g.get("win_termination") if result == "win" else g.get("termination")
+    parts = [
+        f"Game {g['position']}",
+        f"started {g['started_at']:%H:%M} UTC, {g.get('elapsed_min', 0):.0f} min into the session, {gap}",
+        f"{g.get('time_class')} {g.get('time_control') or ''}".strip() + ("" if g.get("rated", True) else " (unrated)"),
+        f"you {g.get('player_color')} {g.get('player_rating') or '?'} vs {g.get('opponent_rating') or '?'}",
+        f"{result}" + (f" ({'opponent ' if result == 'win' else ''}{str(how).replace('_', ' ')})" if how else ""),
+    ]
+    if g.get("analyzed"):
+        acc = f"accuracy {g['accuracy']:.1f}" if g.get("accuracy") is not None else "accuracy n/a"
+        parts.append(f"{acc}, {g.get('blunders', 0)} blunders, {g.get('errors', 0)} mistakes+misses+blunders")
+        if g.get("avg_move_sec") is not None:
+            parts.append(f"{g['avg_move_sec']:.1f}s per move")
+    else:
+        parts.append("not analysed")
+    if g.get("opening_name"):
+        parts.append(str(g["opening_name"]))
+    return " | ".join(parts)
+
+
+def build_session_prompt(timeline: list[dict], items: list[tuple[dict, list[dict]]],
+                         position: dict) -> str:
+    """One playing session: a line per game (all of them) plus full move data for the
+    games to review individually (labelled by their number in the session)."""
+    blocks = [
+        f"=== Game {position.get(str(game['game_id']), '?')} (game_id {game['game_id']}) ===\n{_game_block(game, moves)}"
+        for game, moves in items
+    ]
+    n, k = len(timeline), len(items)
+    chosen = ("all of them" if k == n else
+              f"{k} of them (the analysed games with the most errors) — use the timeline for the rest")
+    return (
+        f"Review this playing session by one player ('you'): {n} games played back to back "
+        f"(a new session starts after a 30+ minute gap; a 10-30 minute gap is a 'mini break'). "
+        "First review the session as a whole: how it went from start to finish, whether "
+        "results, accuracy, blunders or time use changed as it went on (fatigue), how you "
+        "reacted to wins and losses (tilt, momentum), what the mini breaks did, and whether and "
+        "when it would have been better to stop or take a break. Refer to games as 'Game N' "
+        "using the numbers below (their order in the session), never by game_id. Then review "
+        f"each game given move by move ({chosen}) briefly, echoing its game_id exactly in the "
+        "game_id field, in the order given.\n\n"
+        "Session timeline:\n" + "\n".join(_session_line(g) for g in timeline) +
+        f"\n\n{MOVES_LEGEND}\n\n" + "\n\n".join(blocks)
+    )
+
+
+SESSION_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "overall": {
+            "type": "OBJECT",
+            "properties": {
+                "summary": {**_STR, "description": "3-5 sentences on how the session went from start to finish."},
+                "arc": {"type": "ARRAY", "items": _POINT, "description": "2-4 phases of the session in order (e.g. 'Games 1-4: ...'), with what changed and why."},
+                "stop_advice": {**_STR, "description": "1-2 sentences: whether and when stopping or a break would have helped, citing the game number."},
+                "patterns": {"type": "ARRAY", "items": _POINT, "description": "2-4 recurring themes across the games, citing which games (as 'Game N')."},
+                "recommendations": {"type": "ARRAY", "items": _POINT, "description": "2-4 prioritised things to do differently in future sessions."},
+            },
+            "required": ["summary", "arc", "stop_advice", "patterns", "recommendations"],
+        },
+        "games": BATCH_SCHEMA["properties"]["games"],
     },
     "required": ["overall", "games"],
 }
