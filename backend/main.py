@@ -20,7 +20,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from dotenv import load_dotenv
 
 try:
-    from . import ai, auth, brilliance, db, jobs, lines, sessions
+    from . import ai, auth, brilliance, db, jobs, lines, sessions, variations
     from .brilliance import compute_pgn_sacrifice_plies, is_brilliant_sacrifice_move
 except ImportError:
     import ai
@@ -30,6 +30,7 @@ except ImportError:
     import jobs
     import lines
     import sessions
+    import variations
     from brilliance import compute_pgn_sacrifice_plies, is_brilliant_sacrifice_move
 
 load_dotenv()
@@ -2809,7 +2810,8 @@ def get_game_detail(game_id: str):
                     {db.sql_round(diff_expr, 1, backend=DB_BACKEND)} AS acc_diff,
                     {MOVE_COUNT_EXPR} AS total_moves,
                     g.pgn_raw,
-                    g.analyzed
+                    g.analyzed,
+                    g.variations
                 FROM games g
                 LEFT JOIN ({single_game_stats_sql}) gms ON gms.game_id = g.game_id
                 WHERE g.game_id = %s
@@ -2821,6 +2823,7 @@ def get_game_detail(game_id: str):
                 raise HTTPException(status_code=404, detail="Game not found")
             game["has_official_chesscom_acc"] = bool(game.get("has_official_chesscom_acc"))
             game["analyzed"] = bool(game.get("analyzed"))
+            user_lines = variations.parse(game.pop("variations", None))
 
             db.execute(
                 cur,
@@ -2921,7 +2924,59 @@ def get_game_detail(game_id: str):
             if mv.get("classification") == "brilliant":
                 mv["classification"] = "best"
 
-    return {"game": game, "moves": moves}
+    return {"game": game, "moves": moves, "variations": user_lines}
+
+
+# ------------------------------------------------------------------------------
+# Your own analysis lines, stored with the game (backend/variations.py)
+# ------------------------------------------------------------------------------
+class VariationCreate(BaseModel):
+    ply: int
+    moves: list[str]
+    note: str = ""
+
+
+class VariationUpdate(BaseModel):
+    moves: Optional[list[str]] = None
+    note: Optional[str] = None
+
+
+def _variation_call(fn):
+    try:
+        with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+            return fn(conn)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except variations.VariationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/games/{game_id}/variations")
+def create_variation(game_id: str, req: VariationCreate, request: Request,
+                     x_admin_token: Optional[str] = Header(None)):
+    """Save a line you played on the board: an alternative to game move `ply`."""
+    _require_admin(request, x_admin_token, "save analysis lines")
+    v, all_lines = _variation_call(lambda conn: variations.create(
+        conn, game_id, req.ply, req.moves, req.note, request.state.user_email))
+    return {"variation": v, "variations": all_lines}
+
+
+@app.put("/api/games/{game_id}/variations/{variation_id}")
+def update_variation(game_id: str, variation_id: str, req: VariationUpdate, request: Request,
+                     x_admin_token: Optional[str] = Header(None)):
+    """Change a saved line's moves and/or note."""
+    _require_admin(request, x_admin_token, "edit analysis lines")
+    v, all_lines = _variation_call(lambda conn: variations.update(
+        conn, game_id, variation_id, req.moves, req.note))
+    return {"variation": v, "variations": all_lines}
+
+
+@app.delete("/api/games/{game_id}/variations/{variation_id}")
+def delete_variation(game_id: str, variation_id: str, request: Request,
+                     x_admin_token: Optional[str] = Header(None)):
+    _require_admin(request, x_admin_token, "delete analysis lines")
+    all_lines = _variation_call(lambda conn: variations.delete(conn, game_id, variation_id))
+    return {"variations": all_lines}
 
 
 # ------------------------------------------------------------------------------
@@ -2995,6 +3050,7 @@ def _load_game_for_ai(conn, game_id: str, with_lines: bool = True) -> tuple[dict
             print(f"Engine lines for {game_id} failed: {e}")
     detail = get_game_detail(game_id)
     game, moves = detail["game"], detail["moves"]
+    game["variations"] = detail.get("variations") or []
     with conn.cursor() as cur:
         db.execute(cur, "SELECT ply, clock_sec FROM moves WHERE game_id = %s", (game_id,))
         clocks = {int(r["ply"]): r["clock_sec"] for r in cur.fetchall()}
@@ -3405,6 +3461,7 @@ def ai_insights(req: AIInsightsRequest, request: Request, x_admin_token: Optiona
 # Registered last so every /api route above takes precedence.
 # ------------------------------------------------------------------------------
 STATIC_DIR = os.getenv("STATIC_DIR", "").strip()
+NO_CACHE = {"Cache-Control": "no-cache"}
 if STATIC_DIR and os.path.isdir(STATIC_DIR):
     _static_root = os.path.realpath(STATIC_DIR)
     if os.path.isdir(os.path.join(_static_root, "assets")):
@@ -3416,5 +3473,9 @@ if STATIC_DIR and os.path.isdir(STATIC_DIR):
             raise HTTPException(status_code=404, detail="Not found")
         candidate = os.path.realpath(os.path.join(_static_root, full_path))
         if full_path and candidate.startswith(_static_root + os.sep) and os.path.isfile(candidate):
+            if candidate.endswith(".html"):
+                return FileResponse(candidate, headers=NO_CACHE)
             return FileResponse(candidate)
-        return FileResponse(os.path.join(_static_root, "index.html"))
+        # Browsers must re-check the page shell, or after a deploy they keep loading the old
+        # build's scripts against the new API. Built assets have hashed names, so they can cache.
+        return FileResponse(os.path.join(_static_root, "index.html"), headers=NO_CACHE)

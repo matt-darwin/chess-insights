@@ -4,7 +4,7 @@ import { Sparkles, RefreshCw, ThumbsUp, AlertTriangle, Target, Lightbulb, Loader
 // The AI coach is admin-only. Locally with ADMIN_TOKEN set, send the token saved on the
 // Data page; behind IAP the signed-in admin's identity is enough.
 const TOKEN_KEY = "chessInsightsAdminToken";
-function authHeaders() {
+export function authHeaders() {
   const token = typeof localStorage !== "undefined" ? localStorage.getItem(TOKEN_KEY) : null;
   return token ? { "X-Admin-Token": token } : {};
 }
