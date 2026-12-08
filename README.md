@@ -395,6 +395,8 @@ Click any game row (or its **Replay** button) to open the interactive board moda
 
 New analyses store each position's best move, line and second choice as they go. Older games get them the first time they are opened or reviewed: the API runs Stockfish on just the positions where the move cost something, which takes a few seconds once.
 
+* **Your own lines:** play moves on the board (click a piece then a square, or drag it) to try something else. Playing the game's own next move just steps forward; any other move starts **your line** instead of that move (amber, next to the engine's blue). Keep playing to extend it, step back with the arrow keys and play a different move to change it, **Cut here** to drop the moves after the current one, add a note, or **Delete** it. Playing on from an engine line makes a copy of your own. Lines are saved with the game as you go (admins only on Google Cloud; anyone locally), every move is checked for legality, and Stockfish's verdict on where the line ends is shown. Moves with lines are marked ✎ in the move list, all of a game's lines are listed under it, and Gemini reviews and chats see them as your own analysis.
+
 ---
 
 ## Configuration Reference
@@ -529,6 +531,8 @@ Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs) (loca
 | `GET` | `/api/insights` | Aggregated KPIs, distributions, openings, move quality and mistakes for the active filters. |
 | `GET` | `/api/games` | Paginated game list supporting all dashboard filters. |
 | `GET` | `/api/games/{game_id}` | Game metadata, PGN, accuracies and ply-by-ply evaluations. |
+| `POST` | `/api/games/{game_id}/variations` | Admin: save one of your own lines: `{"ply": n, "moves": ["SAN", ...], "note": ""}` (`ply` = the game move it replaces; one past the last move continues after the game). Moves are checked and the end position evaluated. Game detail returns the saved lines as `variations`. |
+| `PUT` / `DELETE` | `/api/games/{game_id}/variations/{id}` | Admin: change a line's `moves` and/or `note`, or delete it. |
 | `GET` | `/api/games/{game_id}/lines` | Stockfish's best move, line and second choice for each ply (computed on first request for older games). |
 | `GET` | `/api/sessions` | Playing sessions (30-minute gap rule, 10-minute mini breaks) and performance by game number, time into session, games since a break, previous results, breaks and session length; fatigue point. Accepts all dashboard filters. |
 | `GET` | `/api/sessions/list` | Sessions in the date range, newest first: `offset`, `limit` (default 10, max 50) plus all dashboard filters. Only sessions with a game matching the filters are listed. |

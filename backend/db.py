@@ -279,6 +279,7 @@ _PG_GAME_EXTRA_COLS = [
     ("win_termination", "VARCHAR(32)"),
     ("started_at", "TIMESTAMPTZ"),        # from the PGN's UTCDate/UTCTime (played_at = end)
     ("rated", "SMALLINT"),                # 1 rated, 0 unrated (Chess.com API); NULL = not yet known
+    ("variations", "TEXT"),               # your own analysis lines, JSON (backend/variations.py)
 ]
 
 _S2_GAME_EXTRA_COLS = [
@@ -295,6 +296,7 @@ _S2_GAME_EXTRA_COLS = [
     ("win_termination", "VARCHAR(32)"),
     ("started_at", "DATETIME(6)"),
     ("rated", "SMALLINT"),
+    ("variations", "LONGTEXT"),
 ]
 
 

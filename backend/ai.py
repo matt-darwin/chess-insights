@@ -631,7 +631,21 @@ def _game_block(game: dict, moves: list[dict]) -> str:
         "app_cause": game.get("win_cause") if game.get("result") == "win" else game.get("loss_cause"),
         "app_game_flow": game.get("game_flow"),
     }
-    return f"GAME: {json.dumps(_compact(meta), default=str)}\nMOVES:\n" + "\n".join(lines)
+    out = f"GAME: {json.dumps(_compact(meta), default=str)}\nMOVES:\n" + "\n".join(lines)
+    own = game.get("variations") or []
+    if own:
+        rows = []
+        for v in own[:20]:
+            ply = int(v.get("ply") or 0)
+            label = move_label(ply, "").strip()
+            ev = v.get("eval_cp")
+            verdict = ("" if ev is None else
+                       f" -> Stockfish {'mate' if v.get('mate') is not None and abs(ev) >= 10000 else f'{ev / 100:+.2f}'} for you")
+            note = f' (note: "{str(v.get("note"))[:200]}")' if v.get("note") else ""
+            rows.append(f"instead of ply {ply} ({label}): {' '.join(v.get('moves') or [])}{verdict}{note}")
+        out += ("\nYOUR OWN ANALYSIS LINES (played on the board by the player, not engine lines; "
+                "the Stockfish value is for the position at the end of the line):\n" + "\n".join(rows))
+    return out
 
 
 MOVES_LEGEND = (
