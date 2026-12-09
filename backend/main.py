@@ -3100,6 +3100,8 @@ def ai_review_games_batch(req: AIBatchRequest, request: Request, x_admin_token: 
             items.append((game, moves))
         if not items:
             raise HTTPException(status_code=409, detail="None of the selected games have been analysed by Stockfish yet")
+        # Oldest first, whatever order they were ticked or listed in.
+        items.sort(key=lambda it: _sort_time(it[0].get("played_at")))
 
         prompt = ai.build_batch_prompt(items)
         try:
@@ -3123,17 +3125,21 @@ class AISessionRequest(BaseModel):
     game_ids: list[str]            # every game of the session
     refresh: bool = False
     deep: bool = False
+    chunk: int = 0                 # which block of AI_SESSION_CHUNK analysed games to review
 
 
 AI_SESSION_MAX_GAMES = 200        # timeline rows (cheap)
-AI_SESSION_DETAIL_GAMES = 10      # games sent move by move and reviewed individually
+AI_SESSION_CHUNK = 10             # games sent move by move and reviewed per request
 
 
 @app.post("/api/ai/session")
 def ai_review_session(req: AISessionRequest, request: Request, x_admin_token: Optional[str] = Header(None)):
-    """Review a playing session: how it went from start to finish (momentum, tilt, breaks,
-    fatigue, when to stop) from a timeline of every game, plus individual reviews of up to
-    10 games (the ones with the most errors when the session is longer)."""
+    """Review a playing session, in chronological blocks of 10 analysed games.
+
+    Chunk 0: the session as a whole (momentum, tilt, breaks, fatigue, when to stop) from a
+    timeline of every game, plus reviews of the first 10 analysed games. Chunks 1, 2, ...:
+    reviews of the next 10 games each, with the timeline for context. The response says
+    how many chunks there are; the client asks for the rest in turn."""
     _require_admin(request, x_admin_token, "use the AI coach")
     if not ai.enabled():
         raise HTTPException(status_code=503, detail="Gemini is not configured (set GEMINI_API_KEY)")
@@ -3153,15 +3159,15 @@ def ai_review_session(req: AISessionRequest, request: Request, x_admin_token: Op
         analysed = [g for g in timeline if g["analyzed"]]
         if not analysed:
             raise HTTPException(status_code=409, detail="None of this session's games have been analysed by Stockfish yet")
-        detail = analysed
-        if len(detail) > AI_SESSION_DETAIL_GAMES:
-            worst = sorted(detail, key=lambda g: (-g["errors"], -g["blunders"], g["accuracy"] or 100))
-            keep = {g["game_id"] for g in worst[:AI_SESSION_DETAIL_GAMES]}
-            detail = [g for g in timeline if g["game_id"] in keep]
+        chunks = math.ceil(len(analysed) / AI_SESSION_CHUNK)
+        if not 0 <= req.chunk < chunks:
+            raise HTTPException(status_code=400, detail=f"This session has {chunks} block(s) of games to review")
+        detail = analysed[req.chunk * AI_SESSION_CHUNK:(req.chunk + 1) * AI_SESSION_CHUNK]
         position = {g["game_id"]: g["position"] for g in timeline}
 
-        items, skipped = [], [{"game_id": g["game_id"], "reason": "not analysed by Stockfish yet"}
-                              for g in timeline if not g["analyzed"]]
+        items = []
+        skipped = ([{"game_id": g["game_id"], "reason": "not analysed by Stockfish yet"}
+                    for g in timeline if not g["analyzed"]] if req.chunk == 0 else [])
         lines_until = time.monotonic() + AI_BATCH_LINES_SECONDS
         for g in detail:
             try:
@@ -3174,11 +3180,17 @@ def ai_review_session(req: AISessionRequest, request: Request, x_admin_token: Op
         if not items:
             raise HTTPException(status_code=409, detail="None of this session's games have been analysed by Stockfish yet")
 
-        prompt = ai.build_session_prompt(timeline, items, position)
+        if req.chunk == 0:
+            prompt = ai.build_session_prompt(timeline, items, position, len(analysed))
+            schema = ai.SESSION_SCHEMA
+        else:
+            prompt = ai.build_session_chunk_prompt(timeline, items, position)
+            schema = ai.SESSION_GAMES_SCHEMA
+        subject = (f"#{req.chunk}:" if req.chunk else "") + ",".join(g["game_id"] for g in timeline)
         try:
             out = ai.cached_generate(
-                conn, DB_BACKEND, "session", ",".join(g["game_id"] for g in timeline),
-                ai.COACH_SYSTEM, prompt, ai.SESSION_SCHEMA, req.refresh, request.state.user_email,
+                conn, DB_BACKEND, "session", subject[:255],
+                ai.COACH_SYSTEM, prompt, schema, req.refresh, request.state.user_email,
                 postprocess=lambda r: ai.fix_batch(r, items), deep=req.deep, per_attempt=100,
             )
         except ai.AIError as exc:
@@ -3187,8 +3199,11 @@ def ai_review_session(req: AISessionRequest, request: Request, x_admin_token: Op
 
     resp = _ai_response(out)
     resp["games_meta"] = [{**_game_meta(g), "position": position.get(str(g["game_id"]))} for g, _ in items]
+    resp["chunk"] = req.chunk
+    resp["chunks"] = chunks
     resp["session"] = {
         "games": len(timeline),
+        "analysed": len(analysed),
         "reviewed": len(items),
         "start": timeline[0]["started_at"].isoformat(),
         "end": timeline[-1]["played_at"].isoformat(),
@@ -3198,6 +3213,10 @@ def ai_review_session(req: AISessionRequest, request: Request, x_admin_token: Op
     }
     resp["skipped"] = skipped
     return resp
+
+
+def _sort_time(v) -> str:
+    return v.astimezone(timezone.utc).isoformat() if hasattr(v, "astimezone") else str(v or "")
 
 
 def _save_game_reviews(conn, out: dict, items: list, deep: bool, user_email: Optional[str]) -> None:
