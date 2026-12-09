@@ -730,17 +730,25 @@ def _session_line(g: dict) -> str:
     return " | ".join(parts)
 
 
-def build_session_prompt(timeline: list[dict], items: list[tuple[dict, list[dict]]],
-                         position: dict) -> str:
-    """One playing session: a line per game (all of them) plus full move data for the
-    games to review individually (labelled by their number in the session)."""
-    blocks = [
+def _session_blocks(items, position) -> list[str]:
+    return [
         f"=== Game {position.get(str(game['game_id']), '?')} (game_id {game['game_id']}) ===\n{_game_block(game, moves)}"
         for game, moves in items
     ]
+
+
+def build_session_prompt(timeline: list[dict], items: list[tuple[dict, list[dict]]],
+                         position: dict, analysed: Optional[int] = None) -> str:
+    """One playing session: a line per game (all of them) plus full move data for the
+    first block of games to review individually (labelled by their number in the session).
+    Later blocks are reviewed by separate requests (build_session_chunk_prompt)."""
+    blocks = _session_blocks(items, position)
     n, k = len(timeline), len(items)
+    analysed = analysed if analysed is not None else k
     chosen = ("all of them" if k == n else
-              f"{k} of them (the analysed games with the most errors) — use the timeline for the rest")
+              f"the first {k} analysed games; the other games are reviewed separately, so use the "
+              "timeline for them in the session review" if analysed > k else
+              f"the {k} analysed games")
     return (
         f"Review this playing session by one player ('you'): {n} games played back to back "
         f"(a new session starts after a 30+ minute gap; a 10-30 minute gap is a 'mini break'). "
@@ -754,6 +762,29 @@ def build_session_prompt(timeline: list[dict], items: list[tuple[dict, list[dict
         "Session timeline:\n" + "\n".join(_session_line(g) for g in timeline) +
         f"\n\n{MOVES_LEGEND}\n\n" + "\n\n".join(blocks)
     )
+
+
+def build_session_chunk_prompt(timeline: list[dict], items: list[tuple[dict, list[dict]]],
+                               position: dict) -> str:
+    """A later block of a session's games: individual reviews only, with the timeline so the
+    reviews can mention where in the session each game came."""
+    return (
+        f"These are some of the {len(timeline)} games of one playing session by one player "
+        "('you'), played back to back. The session as a whole has already been reviewed; now "
+        f"review each of these {len(items)} games briefly (2-4 turning points), in the order "
+        "given, echoing its game_id exactly in the game_id field. Refer to games as 'Game N' "
+        "using their numbers in the session, never by game_id; you may note where the game "
+        "came in the session (e.g. after a run of losses, late in a long session).\n\n"
+        "Session timeline:\n" + "\n".join(_session_line(g) for g in timeline) +
+        f"\n\n{MOVES_LEGEND}\n\n" + "\n\n".join(_session_blocks(items, position))
+    )
+
+
+SESSION_GAMES_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {"games": BATCH_SCHEMA["properties"]["games"]},
+    "required": ["games"],
+}
 
 
 SESSION_SCHEMA = {

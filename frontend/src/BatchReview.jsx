@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Sparkles, ChevronLeft, ChevronRight, X, Layers, Target, Brain, AlertTriangle, MessageSquare, TrendingDown, Coffee } from "lucide-react";
 import GameModal from "./GameModal";
 import { AIChat } from "./AIChat";
@@ -81,11 +81,61 @@ export default function BatchReview({ gameIds, deep = false, onClose, session = 
   const [openGame, setOpenGame] = useState(null); // { gameId, ply, review }
   const [chatOpen, setChatOpen] = useState(false);
 
+  // Sessions are reviewed in blocks of 10 games: the first answer covers the session as a
+  // whole plus games 1-10; later blocks (one request each) are fetched in turn and appended.
+  const [more, setMore] = useState({ games: [], meta: [], loading: null, error: null });
+  const runId = useRef(0);
   const run = (refresh = false, deep = false) => {
+    const id = ++runId.current;
     setState((s) => ({ ...s, loading: true, error: null, deep }));
-    postJSON(session ? "/api/ai/session" : "/api/ai/games/batch", { game_ids: gameIds, refresh, deep })
-      .then((data) => setState({ loading: false, data, error: null, deep }))
-      .catch((err) => setState((s) => ({ ...s, loading: false, error: err.message })));
+    setMore({ games: [], meta: [], loading: null, error: null });
+    const url = session ? "/api/ai/session" : "/api/ai/games/batch";
+    postJSON(url, { game_ids: gameIds, refresh, deep })
+      .then(async (data) => {
+        if (id !== runId.current) return;
+        setState({ loading: false, data, error: null, deep });
+        for (let chunk = 1; session && chunk < (data.chunks || 1); chunk++) {
+          setMore((m) => ({ ...m, loading: chunk }));
+          try {
+            const part = await postJSON(url, { game_ids: gameIds, refresh, deep, chunk });
+            if (id !== runId.current) return;
+            setMore((m) => ({
+              ...m,
+              games: [...m.games, ...(part.result?.games || [])],
+              meta: [...m.meta, ...(part.games_meta || [])],
+            }));
+          } catch (err) {
+            if (id !== runId.current) return;
+            setMore((m) => ({ ...m, loading: null, error: { chunk, message: err.message } }));
+            return;
+          }
+        }
+        if (id === runId.current) setMore((m) => ({ ...m, loading: null }));
+      })
+      .catch((err) => id === runId.current && setState((s) => ({ ...s, loading: false, error: err.message })));
+  };
+  // Retry a block that failed (e.g. Gemini busy), then carry on with the rest.
+  const resumeFrom = async (chunk) => {
+    const id = runId.current;
+    const data = state.data;
+    const url = "/api/ai/session";
+    setMore((m) => ({ ...m, error: null }));
+    for (let c = chunk; c < (data?.chunks || 1); c++) {
+      setMore((m) => ({ ...m, loading: c }));
+      try {
+        const part = await postJSON(url, { game_ids: gameIds, deep: state.deep, chunk: c });
+        if (id !== runId.current) return;
+        setMore((m) => ({
+          ...m,
+          games: [...m.games, ...(part.result?.games || [])],
+          meta: [...m.meta, ...(part.games_meta || [])],
+        }));
+      } catch (err) {
+        if (id === runId.current) setMore((m) => ({ ...m, loading: null, error: { chunk: c, message: err.message } }));
+        return;
+      }
+    }
+    if (id === runId.current) setMore((m) => ({ ...m, loading: null }));
   };
 
   useEffect(() => {
@@ -95,8 +145,9 @@ export default function BatchReview({ gameIds, deep = false, onClose, session = 
 
   const data = state.data;
   const overall = data?.result?.overall;
-  const games = data?.result?.games || [];
-  const metaById = Object.fromEntries((data?.games_meta || []).map((m) => [m.game_id, m]));
+  const games = useMemo(() => [...(data?.result?.games || []), ...more.games], [data, more.games]);
+  const allMeta = useMemo(() => [...(data?.games_meta || []), ...more.meta], [data, more.meta]);
+  const metaById = Object.fromEntries(allMeta.map((m) => [m.game_id, m]));
   const current = games[page];
   const n = games.length;
 
@@ -174,14 +225,31 @@ export default function BatchReview({ gameIds, deep = false, onClose, session = 
             <div className={`space-y-5 ${state.loading ? "opacity-60" : ""}`}>
               <DeepBadge meta={data} deepModel={deepModel} />
 
-              {session && data.session && data.session.reviewed < data.session.games && (
+              {session && data.session && data.session.analysed < data.session.games && (
                 <p className="text-xs text-slate-400">
-                  The session review uses all {data.session.games} games; individual reviews cover{" "}
-                  {data.session.reviewed} of them
-                  {data.session.games - (data.skipped?.length || 0) > data.session.reviewed
-                    ? " (the analysed games with the most errors)"
-                    : ""}
-                  .
+                  {data.session.games - data.session.analysed} of the session's {data.session.games} games haven't
+                  been analysed by Stockfish yet, so they're only in the session review, not reviewed one by one.
+                </p>
+              )}
+              {session && more.loading != null && (
+                <p className="flex items-center gap-2 text-xs text-violet-200">
+                  <Sparkles className="w-3.5 h-3.5 animate-pulse" />
+                  Reviewing the next {Math.min(10, (data.session?.analysed || 0) - games.length)} games (block{" "}
+                  {more.loading + 1} of {data.chunks}, {games.length} of {data.session?.analysed} done)… the reviews so far are
+                  below.
+                </p>
+              )}
+              {session && more.error && (
+                <p className="flex flex-wrap items-center gap-2 text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-md px-2 py-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  Couldn't review block {more.error.chunk + 1} of {data.chunks} ({games.length} of{" "}
+                  {data.session?.analysed} games done): {more.error.message}
+                  <button
+                    onClick={() => resumeFrom(more.error.chunk)}
+                    className="underline text-amber-200 hover:text-white cursor-pointer"
+                  >
+                    Try again
+                  </button>
                 </p>
               )}
 
@@ -314,7 +382,7 @@ export default function BatchReview({ gameIds, deep = false, onClose, session = 
               {chatOpen ? (
                 <AIChat
                   gameIds={games.filter((g) => !g.missing).map((g) => g.game_id)}
-                  initialGames={(data.games_meta || []).filter((m) => games.some((g) => g.game_id === m.game_id && !g.missing))}
+                  initialGames={allMeta.filter((m) => games.some((g) => g.game_id === m.game_id && !g.missing))}
                   seed={{ kind: session ? "session review" : "multi-game review", ...data.result }}
                   onOpenGame={(gid) => {
                     const i = games.findIndex((g) => g.game_id === gid);
