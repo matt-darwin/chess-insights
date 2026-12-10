@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Sparkles, ChevronLeft, ChevronRight, X, Layers, Target, Brain, AlertTriangle, MessageSquare, TrendingDown, Coffee } from "lucide-react";
 import GameModal from "./GameModal";
+import { PgnExportButton } from "./PgnExport";
 import { AIChat } from "./AIChat";
 import {
   useAIStatus,
@@ -151,6 +152,17 @@ export default function BatchReview({ gameIds, deep = false, onClose, session = 
   const current = games[page];
   const n = games.length;
 
+  // Session games whose block hasn't come back yet: shown greyed out in the pager until it does.
+  const pending = useMemo(() => {
+    if (!session || !data?.chunks || data.chunks < 2) return [];
+    const have = new Set(games.map((g) => g.game_id));
+    const order = (session.games || []).map((g, i) => ({ ...g, position: i + 1 }));
+    return order.filter((g) => g.analyzed && !have.has(g.game_id)).map((g, i) => ({
+      ...g,
+      block: Math.floor((games.length + i) / 10),
+    }));
+  }, [session, data, games]);
+
   // The current game's review in the single-game response shape, so the replay can show it.
   const currentReview = useMemo(() => {
     if (!current || current.missing) return null;
@@ -203,9 +215,15 @@ export default function BatchReview({ gameIds, deep = false, onClose, session = 
                 `Gemini review of ${gameIds.length} games`
               )}
             </h2>
-            <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 cursor-pointer">
-              <X className="w-4 h-4" />
-            </button>
+            <span className="flex items-center gap-1.5 shrink-0">
+              <PgnExportButton
+                gameIds={gameIds}
+                title={session ? `${gameIds.length}-game session, ${sessionWhen(session)}` : `${gameIds.length} games`}
+              />
+              <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </span>
           </div>
 
           {state.error && <ErrorNote message={state.error} />}
@@ -312,6 +330,27 @@ export default function BatchReview({ gameIds, deep = false, onClose, session = 
                           >
                             {m?.position ?? i + 1}
                           </button>
+                        );
+                      })}
+                      {pending.map((g) => {
+                        const active = more.loading != null && !more.error;
+                        const busy = active && g.block === more.loading;
+                        return (
+                          <span
+                            key={g.game_id}
+                            title={
+                              more.error
+                                ? "Not reviewed yet: Try again above"
+                                : busy
+                                ? "Gemini is reviewing this game…"
+                                : `Waiting for block ${g.block + 1} of ${data.chunks}`
+                            }
+                            className={`w-7 h-7 text-xs rounded-md border border-slate-700/70 bg-slate-800/40 text-slate-500 flex items-center justify-center cursor-default ${
+                              busy ? "animate-pulse" : "opacity-60"
+                            }`}
+                          >
+                            {g.position}
+                          </span>
                         );
                       })}
                     </div>

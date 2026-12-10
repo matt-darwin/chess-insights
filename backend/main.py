@@ -20,7 +20,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from dotenv import load_dotenv
 
 try:
-    from . import ai, auth, brilliance, db, jobs, lines, sessions, variations
+    from . import ai, auth, brilliance, db, jobs, lines, pgn_export, sessions, variations
     from .brilliance import compute_pgn_sacrifice_plies, is_brilliant_sacrifice_move
 except ImportError:
     import ai
@@ -29,6 +29,7 @@ except ImportError:
     import db
     import jobs
     import lines
+    import pgn_export
     import sessions
     import variations
     from brilliance import compute_pgn_sacrifice_plies, is_brilliant_sacrifice_move
@@ -2925,6 +2926,28 @@ def get_game_detail(game_id: str):
                 mv["classification"] = "best"
 
     return {"game": game, "moves": moves, "variations": user_lines}
+
+
+# ------------------------------------------------------------------------------
+# Annotated PGN export for Lichess studies (backend/pgn_export.py)
+# ------------------------------------------------------------------------------
+class PgnExportRequest(BaseModel):
+    game_ids: list[str]
+
+
+@app.post("/api/games/export-pgn")
+def export_pgn(req: PgnExportRequest):
+    """Annotated PGNs (evals, mistake marks, engine and your own lines, Gemini comments,
+    clocks) of the given games, oldest first, ready to paste into a Lichess study."""
+    if not req.game_ids:
+        raise HTTPException(status_code=400, detail="No games to export")
+    if len(req.game_ids) > pgn_export.MAX_EXPORT_GAMES:
+        raise HTTPException(status_code=400,
+                            detail=f"Export at most {pgn_export.MAX_EXPORT_GAMES} games at a time")
+    with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
+        out = pgn_export.export(conn, DB_BACKEND, req.game_ids)
+    out["chapters_per_study"] = pgn_export.LICHESS_STUDY_CHAPTERS
+    return out
 
 
 # ------------------------------------------------------------------------------

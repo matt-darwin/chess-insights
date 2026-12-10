@@ -38,6 +38,7 @@ import TimeInsights from "./TimeInsights";
 import SessionInsights from "./SessionInsights";
 import { AICoach, useAIStatus, GeminiButton, DEEP_LABEL } from "./AICoach";
 import BatchReview, { BATCH_MAX } from "./BatchReview";
+import { PgnExportButton } from "./PgnExport";
 import { ChatsModal } from "./AIChat";
 import OpeningFamiliesTable from "./OpeningFamiliesTable";
 import useChartHeight from "./useChartHeight";
@@ -3065,6 +3066,7 @@ export default function App() {
                   >
                     Chat about these
                   </button>
+                  <PgnExportButton small gameIds={batchSel} title={`${batchSel.length} selected games`} />
                   <button
                     onClick={() => setBatchSel([])}
                     className="text-slate-500 hover:text-slate-300 px-2 py-1.5 cursor-pointer"
