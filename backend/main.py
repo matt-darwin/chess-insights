@@ -2933,6 +2933,10 @@ def get_game_detail(game_id: str):
 # ------------------------------------------------------------------------------
 class PgnExportRequest(BaseModel):
     game_ids: list[str]
+    engine_lines: bool = True   # engine's better line on mistakes
+    evals: bool = True          # [%eval] per move
+    categories: bool = True     # ?! ? ?? ! !! marks
+    annotations: bool = True    # Gemini review comments
 
 
 @app.post("/api/games/export-pgn")
@@ -2945,7 +2949,10 @@ def export_pgn(req: PgnExportRequest):
         raise HTTPException(status_code=400,
                             detail=f"Export at most {pgn_export.MAX_EXPORT_GAMES} games at a time")
     with db.connect(dict_rows=True, backend=DB_BACKEND) as conn:
-        out = pgn_export.export(conn, DB_BACKEND, req.game_ids)
+        out = pgn_export.export(conn, DB_BACKEND, req.game_ids, {
+            "engine_lines": req.engine_lines, "evals": req.evals,
+            "categories": req.categories, "annotations": req.annotations,
+        })
     out["chapters_per_study"] = pgn_export.LICHESS_STUDY_CHAPTERS
     return out
 
