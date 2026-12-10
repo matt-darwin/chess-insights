@@ -25,6 +25,19 @@ export function PgnExportButton({ gameIds, title, small = false, className = "" 
   );
 }
 
+// "clock times, your own analysis lines, ... and Gemini's comments (3 reviewed games)"
+function included(opts, reviewed) {
+  const parts = ["clock times", "your own analysis lines"];
+  if (opts.evals) parts.push("Stockfish evals");
+  if (opts.categories) parts.push("move marks (?! ? ??)");
+  if (opts.engine_lines) parts.push("the engine's better line on mistakes");
+  if (opts.annotations)
+    parts.push(
+      reviewed ? `Gemini's review comments (${reviewed} reviewed game${reviewed === 1 ? "" : "s"})` : "Gemini's review comments (none of these games has a review yet)"
+    );
+  return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
+}
+
 function CopyBlock({ text, label, filename }) {
   const [copied, setCopied] = useState(false);
   const copy = () =>
@@ -68,20 +81,46 @@ function CopyBlock({ text, label, filename }) {
   );
 }
 
+// What to include, one tick box each; remembered between exports.
+const OPTIONS = [
+  { key: "engine_lines", label: "Engine lines", hint: "The engine's better line as a variation on each mistake" },
+  { key: "evals", label: "Engine evals", hint: "Stockfish's evaluation after every move ([%eval])" },
+  { key: "categories", label: "Move categorisations", hint: "?! inaccuracy, ? mistake, ?? blunder, ! great, !! brilliant" },
+  { key: "annotations", label: "Gemini annotations", hint: "The saved Gemini review: summary, lesson and turning-point comments" },
+];
+const OPTIONS_KEY = "pgnExportOptions";
+const DEFAULT_OPTIONS = Object.fromEntries(OPTIONS.map((o) => [o.key, true]));
+
+function loadOptions() {
+  try {
+    return { ...DEFAULT_OPTIONS, ...JSON.parse(localStorage.getItem(OPTIONS_KEY) || "{}") };
+  } catch {
+    return DEFAULT_OPTIONS;
+  }
+}
+
 /** Annotated PGNs of `gameIds` (oldest first), split into Lichess-study-sized parts. */
 export default function PgnExport({ gameIds, title, onClose }) {
   const [state, setState] = useState({ loading: true, data: null, error: null });
+  const [opts, setOpts] = useState(loadOptions);
+  const toggle = (key) =>
+    setOpts((o) => {
+      const next = { ...o, [key]: !o[key] };
+      localStorage.setItem(OPTIONS_KEY, JSON.stringify(next));
+      return next;
+    });
 
   useEffect(() => {
     let cancelled = false;
-    postJSON("/api/games/export-pgn", { game_ids: gameIds })
+    setState((s) => ({ ...s, loading: true, error: null }));
+    postJSON("/api/games/export-pgn", { game_ids: gameIds, ...opts })
       .then((data) => !cancelled && setState({ loading: false, data, error: null }))
       .catch((err) => !cancelled && setState({ loading: false, data: null, error: err.message }));
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameIds.join(",")]);
+  }, [gameIds.join(","), JSON.stringify(opts)]);
 
   useEffect(() => {
     const onKey = (e) => e.key === "Escape" && onClose();
@@ -125,15 +164,27 @@ export default function PgnExport({ gameIds, title, onClose }) {
           </button>
         </div>
 
-        {state.loading && <p className="text-sm text-slate-400">Building the PGN of {gameIds.length} games…</p>}
+        <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-slate-300">
+          {OPTIONS.map((o) => (
+            <label key={o.key} title={o.hint} className="flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={!!opts[o.key]}
+                onChange={() => toggle(o.key)}
+                className="accent-sky-500 cursor-pointer"
+              />
+              {o.label}
+            </label>
+          ))}
+        </div>
+
+        {state.loading && !data && <p className="text-sm text-slate-400">Building the PGN of {gameIds.length} games…</p>}
         {state.error && <p className="text-sm text-rose-300">Couldn't export: {state.error}</p>}
 
         {data && (
-          <>
+          <div className={`space-y-4 ${state.loading ? "opacity-50" : ""}`}>
             <p className="text-xs text-slate-400 leading-relaxed">
-              {data.games.length} game{data.games.length === 1 ? "" : "s"}, oldest first, with Stockfish evals, mistake
-              marks (?! ? ??) and the engine's better line, your own analysis lines, clock times
-              {reviewed ? `, and Gemini's review comments (${reviewed} reviewed game${reviewed === 1 ? "" : "s"})` : ""}.
+              {data.games.length} game{data.games.length === 1 ? "" : "s"}, oldest first, with {included(opts, reviewed)}.
               On Lichess, open or create a study, click <b className="text-slate-200">+</b> (Add chapter), choose the{" "}
               <b className="text-slate-200">PGN</b> tab and paste: each game becomes a chapter.
               {parts.length > 1 && ` A study holds up to ${per} chapters, so the export is split into ${parts.length} parts, one per study.`}
@@ -157,7 +208,7 @@ export default function PgnExport({ gameIds, title, onClose }) {
                 filename={`chess-insights-${stamp}${parts.length > 1 ? `-part${i + 1}` : ""}.pgn`}
               />
             ))}
-          </>
+          </div>
         )}
       </div>
     </div>

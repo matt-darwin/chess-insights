@@ -28,6 +28,15 @@ except ImportError:  # flat layout inside the API container
 LICHESS_STUDY_CHAPTERS = 64
 MAX_EXPORT_GAMES = 500
 
+# What goes into the export, each one a tick box in the export window (all on by default).
+# Clock times and your own analysis lines are always kept.
+DEFAULT_OPTIONS = {
+    "engine_lines": True,   # the engine's better line as a variation on mistakes
+    "evals": True,          # [%eval] after each move (and at the end of your lines)
+    "categories": True,     # ?! ? ?? ! !! on the moves
+    "annotations": True,    # Gemini review comments
+}
+
 NAGS = {
     "inaccuracy": chess.pgn.NAG_DUBIOUS_MOVE,    # ?!
     "mistake": chess.pgn.NAG_MISTAKE,            # ?
@@ -101,7 +110,7 @@ def _latest_reviews(conn, backend, game_ids: list[str]) -> dict[str, dict]:
     return {gid: v[1] for gid, v in out.items()}
 
 
-def _annotate(row: dict, moves: list[dict], review: Optional[dict]) -> Optional[str]:
+def _annotate(row: dict, moves: list[dict], review: Optional[dict], opts: dict = DEFAULT_OPTIONS) -> Optional[str]:
     game = chess.pgn.read_game(io.StringIO(row.get("pgn_raw") or ""))
     if game is None:
         return None
@@ -113,6 +122,8 @@ def _annotate(row: dict, moves: list[dict], review: Optional[dict]) -> Optional[
         if not m or m.get("eval_cp") != BOOK_PLACEHOLDER_CP:
             break
         m["eval_cp"] = None
+    if not opts.get("annotations"):
+        review = None
     tps: dict[int, list[dict]] = {}
     for tp in (review or {}).get("turning_points") or []:
         try:
@@ -137,14 +148,15 @@ def _annotate(row: dict, moves: list[dict], review: Optional[dict]) -> Optional[
             better = tp.get("better") or {}
             if better.get("idea"):
                 texts.append(f"Better: {_clean(better.get('move'))}. {_clean(better['idea'])}".strip())
-        tags = [t for t in (_eval_tag(m.get("eval_cp"), player_white), _clock_tag(clock)) if t]
+        evals = _eval_tag(m.get("eval_cp"), player_white) if opts.get("evals") else None
+        tags = [t for t in (evals, _clock_tag(clock)) if t]
         node.comment = " ".join(texts + tags)
-        if cls in NAGS:
+        if opts.get("categories") and cls in NAGS:
             node.nags = {NAGS[cls]}
 
         # The engine's better line, as an alternative to a mistake.
         best = (m.get("best_line") or m.get("best_move_san") or "").split()
-        if cls in SHOW_BETTER and best and best[0] != node.san():
+        if opts.get("engine_lines") and cls in SHOW_BETTER and best and best[0] != node.san():
             first, _ = _add_line(node.parent, best, MAX_BETTER_PLIES)
             if first is not None:
                 first.starting_comment = "Engine"
@@ -166,7 +178,7 @@ def _annotate(row: dict, moves: list[dict], review: Optional[dict]) -> Optional[
         if first is None:
             continue
         first.starting_comment = " ".join(x for x in ("My line:", _clean(v.get("note"))) if x)
-        if last is not None:
+        if last is not None and opts.get("evals"):
             if v.get("final") == "checkmate" or v.get("mate") == 0:
                 tag = None  # the board already shows it
             elif v.get("mate") is not None:  # mate in N, from the player's side like eval_cp
@@ -180,8 +192,10 @@ def _annotate(row: dict, moves: list[dict], review: Optional[dict]) -> Optional[
     return game.accept(exporter).strip()
 
 
-def export(conn, backend, game_ids: list[str]) -> dict:
-    """Annotated PGN of the given games, oldest first."""
+def export(conn, backend, game_ids: list[str], options: Optional[dict] = None) -> dict:
+    """Annotated PGN of the given games, oldest first. `options` switches parts off (see
+    DEFAULT_OPTIONS)."""
+    opts = {**DEFAULT_OPTIONS, **{k: bool(v) for k, v in (options or {}).items() if k in DEFAULT_OPTIONS}}
     ids = list(dict.fromkeys(str(g).strip() for g in game_ids if str(g).strip()))[:MAX_EXPORT_GAMES]
     if not ids:
         return {"games": [], "skipped": []}
@@ -198,7 +212,7 @@ def export(conn, backend, game_ids: list[str]) -> dict:
             if not isinstance(m, dict):
                 m = dict(zip(("game_id", "ply", "eval_cp", "classification", "best_move_san", "best_line"), m))
             moves.setdefault(str(m["game_id"]), []).append(m)
-    reviews = _latest_reviews(conn, backend, ids)
+    reviews = _latest_reviews(conn, backend, ids) if opts["annotations"] else {}
 
     found = {str(r["game_id"]) for r in rows}
     skipped = [{"game_id": g, "reason": "not found"} for g in ids if g not in found]
@@ -206,7 +220,7 @@ def export(conn, backend, game_ids: list[str]) -> dict:
     for row in sorted(rows, key=lambda r: r["played_at"]):
         gid = str(row["game_id"])
         try:
-            pgn = _annotate(row, moves.get(gid, []), reviews.get(gid))
+            pgn = _annotate(row, moves.get(gid, []), reviews.get(gid), opts)
         except Exception as exc:  # one odd game shouldn't sink the export
             pgn = None
             print(f"PGN export: game {gid} failed: {exc}")
