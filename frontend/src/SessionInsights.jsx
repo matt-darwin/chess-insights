@@ -14,6 +14,7 @@ import {
 import { Coffee, Layers, Timer, Repeat, TrendingDown, CheckCircle2, ChevronLeft, ChevronRight, Sparkles } from "lucide-react";
 import useChartHeight from "./useChartHeight";
 import BatchReview from "./BatchReview";
+import { PgnExportButton } from "./PgnExport";
 import { useAIStatus } from "./AICoach";
 
 const SESSIONS_PAGE = 10;
@@ -374,22 +375,30 @@ function SessionStrip({ session, onOpenGame, onReview }) {
           </React.Fragment>
         ))}
       </div>
+      <span className="sm:ml-auto shrink-0 self-start sm:self-center flex items-center gap-1.5">
+        <PgnExportButton
+          small
+          gameIds={session.games.map((g) => g.game_id)}
+          title={`${session.games.length}-game session, ${start.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`}
+          className="rounded-md"
+        />
       {onReview && (
         <button
           onClick={() => onReview(session)}
           disabled={!analysed}
           title={
             analysed
-              ? `Ask Gemini how this session went${
-                  analysed > 10 ? " (the session as a whole, plus the 10 analysed games with the most errors)" : ""
+              ? `Ask Gemini how this session went, and review each of its games in order${
+                  analysed > 10 ? ` (in blocks of 10, ${Math.ceil(analysed / 10)} requests)` : ""
                 }`
               : "None of these games have been analysed by Stockfish yet"
           }
-          className="sm:ml-auto shrink-0 self-start sm:self-center flex items-center gap-1 text-[11px] text-violet-300 hover:text-violet-100 border border-violet-500/30 hover:bg-violet-500/10 rounded-md px-2 py-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          className="flex items-center gap-1 text-[11px] text-violet-300 hover:text-violet-100 border border-violet-500/30 hover:bg-violet-500/10 rounded-md px-2 py-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
         >
           <Sparkles className="w-3 h-3" /> Review session
         </button>
       )}
+      </span>
     </li>
   );
 }
